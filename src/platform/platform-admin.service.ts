@@ -1,4 +1,5 @@
-import { ForbiddenException, Injectable, Optional, UnauthorizedException } from '@nestjs/common';
+import { BadRequestException, ForbiddenException, Injectable, Optional, UnauthorizedException } from '@nestjs/common';
+import { ADMIN_PASSWORD_MIN } from './platform-admin-invitation.service';
 import { ClsService } from 'nestjs-cls';
 import type { AppClsStore } from '../common/context/request-context';
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
@@ -207,6 +208,49 @@ export class PlatformAdminService {
     // No checker wired is no step-up: refused, never waved through.
     if (!this.stepUps) throw new ForbiddenException({ code: 'step_up_required', message: 'Administrator MFA is not available.' });
     await this.stepUps.assertFreshStepUp(this.cls?.get('platformSessionId'), new Date(), { admin, action: this.cls?.get('platformRoute') ?? 'unknown' });
+  }
+
+  /**
+   * An administrator changes their own password (owner, 2026-11-29).
+   *
+   * The route already demands a fresh step-up (password and authenticator code); the current password is checked here
+   * again, so a session left open inside its step-up window still cannot change the password without knowing it. The
+   * new password follows the setup rule (`ADMIN_PASSWORD_MIN`, at most 200) and must differ from the current one.
+   * Every OTHER session of this administrator is ended; the session that made the change stays signed in. Nothing
+   * about either password is stored or logged.
+   */
+  async changePassword(
+    adminId: Buffer,
+    currentPassword: string,
+    newPassword: string,
+    keepSessionId: Buffer | undefined,
+  ): Promise<{ sessionsEnded: number }> {
+    const admin = await this.prisma.platformAdmin.findFirst({
+      where: { id: adminId, isActive: true, deletedAt: null, adminState: 'active' },
+      select: { id: true, passwordHash: true },
+    });
+    const ok = admin ? await this.hashing.verify(admin.passwordHash, currentPassword) : await this.hashing.verifyDummy(currentPassword);
+    if (!ok || !admin) {
+      throw new BadRequestException({ code: 'current_password_incorrect', message: 'The current password is not correct.' });
+    }
+    if (newPassword.length < ADMIN_PASSWORD_MIN || newPassword.length > 200) {
+      throw new BadRequestException({ code: 'password_too_short', message: `The new password needs at least ${ADMIN_PASSWORD_MIN} characters.` });
+    }
+    if (await this.hashing.verify(admin.passwordHash, newPassword)) {
+      throw new BadRequestException({ code: 'password_unchanged', message: 'The new password must be different from the current one.' });
+    }
+    const passwordHash = await this.hashing.hash(newPassword);
+    const now = new Date();
+    // The new password ends every step-up window, this session's included: the next decision asks again.
+    const [, ended] = await this.prisma.$transaction([
+      this.prisma.platformAdmin.update({ where: { id: admin.id }, data: { passwordHash } }),
+      this.prisma.platformAdminSession.updateMany({
+        where: { adminId: admin.id, revokedAt: null, ...(keepSessionId ? { NOT: { id: keepSessionId } } : {}) },
+        data: { revokedAt: now, stepUpAt: null },
+      }),
+      this.prisma.platformAdminSession.updateMany({ where: { adminId: admin.id, revokedAt: null }, data: { stepUpAt: null } }),
+    ]);
+    return { sessionsEnded: ended.count };
   }
 
   /**

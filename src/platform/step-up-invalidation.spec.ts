@@ -31,8 +31,16 @@ describe('what ends a step-up window, by construction', () => {
       const s = read(f);
       const updates = [...s.matchAll(/platformAdmin\.update(Many)?\(\{[\s\S]{0,400}?passwordHash/g)];
       if (f.endsWith('platform-admin-invitation.service.ts')) expect(updates.length).toBeGreaterThan(0);
+      else if (f.endsWith('platform-admin.service.ts')) expect({ f, updates: updates.length }).toEqual({ f, updates: 1 });
       else expect({ f, updates: updates.length }).toEqual({ f, updates: 0 });
     }
+    // The administrator's own change (owner, 2026-11-29): in one transaction, every other session ends and every
+    // window closes, this session's included.
+    const own = read('src/platform/platform-admin.service.ts');
+    const change = own.slice(own.indexOf('async changePassword('));
+    expect(change).toMatch(/\$transaction\(\[\s*this\.prisma\.platformAdmin\.update\(\{ where: \{ id: admin\.id \}, data: \{ passwordHash \} \}\)/);
+    expect(change).toMatch(/data: \{ revokedAt: now, stepUpAt: null \}/);
+    expect(change).toMatch(/platformAdminSession\.updateMany\(\{ where: \{ adminId: admin\.id, revokedAt: null \}, data: \{ stepUpAt: null \} \}\)/);
     expect(read('src/platform/platform-admin-invitation.service.ts')).toMatch(/adminState: \{ in: \['invited', 'enrolling'\] \}/);
   });
 

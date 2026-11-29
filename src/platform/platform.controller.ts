@@ -12,6 +12,7 @@ import {
   BadRequestException,
   Body,
   Controller,
+  ForbiddenException,
   Get,
   HttpCode,
   HttpStatus,
@@ -174,6 +175,14 @@ interface ListedBusiness {
 class AdminSignInDto {
   @IsEmail() @MaxLength(160) email: string;
   @IsString() @MinLength(1) @MaxLength(200) password: string;
+}
+
+/** Changing the password needs a step-up made this recently, whatever is left of the five-minute window. */
+const FRESH_STEP_UP_FOR_PASSWORD_MS = 2 * 60_000;
+
+class AdminChangePasswordDto {
+  @IsString() @MinLength(1) @MaxLength(200) currentPassword: string;
+  @IsString() @MinLength(1) @MaxLength(200) newPassword: string;
 }
 
 class GrantDto {
@@ -470,6 +479,37 @@ export class PlatformController {
   me(@Req() req: AdminRequest) {
     const a = req.platformAdmin!;
     return { id: binToUuid(a.id), email: a.email, name: a.name };
+  }
+
+  /**
+   * The signed-in administrator changes their own password (owner, 2026-11-29). A fresh step-up first, then the
+   * current password again; the administrator's other sessions end, this one stays. Audited without either password.
+   */
+  @Public()
+  @UseGuards(PlatformAdminGuard)
+  @Throttle({ default: { limit: 5, ttl: 15 * 60_000 } })
+  @Post('admin/password')
+  @HttpCode(HttpStatus.NO_CONTENT)
+  async adminChangePassword(@Body() dto: AdminChangePasswordDto, @Req() req: AdminRequest) {
+    const admin = req.platformAdmin!;
+    await this.admins.requireStepUp(admin);
+    // A NEW code from the authenticator, not just an open window (owner, 2026-11-29): the step-up must be recent.
+    const window = req.platformSessionId
+      ? await this.prisma.platformAdminSession.findUnique({ where: { id: req.platformSessionId }, select: { stepUpAt: true } })
+      : null;
+    if (!window?.stepUpAt || Date.now() - window.stepUpAt.getTime() > FRESH_STEP_UP_FOR_PASSWORD_MS) {
+      throw new ForbiddenException({ code: 'step_up_required', message: 'Confirm with a new code from your authenticator.' });
+    }
+    const { sessionsEnded } = await this.admins.changePassword(admin.id, dto.currentPassword, dto.newPassword, req.platformSessionId);
+    await this.audit.record({
+      admin,
+      action: 'admin.password.changed',
+      targetType: 'PlatformAdmin',
+      targetId: admin.id,
+      targetLabel: admin.email,
+      reason: `Other sessions ended: ${sessionsEnded}`,
+      ip: req.ip ?? null,
+    });
   }
 
   /**
