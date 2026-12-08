@@ -184,10 +184,12 @@ export class BranchEntitlementService {
    */
   async applyPaidTx(
     tx: Prisma.TransactionClient,
-    input: { companyId: Buffer; branchId: Buffer; months: number; amount: number | null; paymentId: Buffer | null; proofId: Buffer | null; actor: string; now: Date },
+    input: { companyId: Buffer; branchId: Buffer; months: number; amount: number | null; paymentId: Buffer | null; proofId: Buffer | null; actor: string; now: Date; appleTransactionId?: string },
   ): Promise<{ applied: boolean; startsAt: Date; endsAt: Date }> {
     const { companyId, branchId, now } = input;
-    const prior = input.proofId
+    const prior = input.appleTransactionId
+      ? await tx.branchPeriod.findFirst({ where: { appleTransactionId: input.appleTransactionId } })
+      : input.proofId
       ? await tx.branchPeriod.findFirst({ where: { paymentProofId: input.proofId, branchId } })
       : input.paymentId
         ? await tx.branchPeriod.findFirst({ where: { paymentId: input.paymentId, branchId } })
@@ -207,7 +209,8 @@ export class BranchEntitlementService {
         id: newUuidV7Bin(),
         companyId,
         branchId,
-        source: 'payment',
+        source: input.appleTransactionId ? 'apple' : 'payment',
+        appleTransactionId: input.appleTransactionId ?? null,
         months: input.months,
         startsAt,
         endsAt,

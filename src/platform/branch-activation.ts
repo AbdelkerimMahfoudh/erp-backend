@@ -41,11 +41,15 @@ export async function activatePendingBranchesTx(
     reference: string;
     now: Date;
     branches: Pick<BranchEntitlementService, 'applyPaidTx'>;
+    /** 0139: an Apple purchase pays for exactly one request, never every waiting one. */
+    onlyRequestId?: Buffer;
+    /** 0139: the Apple transaction behind the purchase; the period is recorded under it, once. */
+    appleTransactionId?: string;
   },
 ): Promise<ActivatedBranch[]> {
   const { companyId, now } = input;
   const pending = await tx.seatAllocation.findMany({
-    where: { companyId, kind: 'store', status: 'pending_payment', replacesBranchId: null },
+    where: { companyId, kind: 'store', status: 'pending_payment', replacesBranchId: null, ...(input.onlyRequestId ? { id: input.onlyRequestId } : {}) },
     orderBy: [{ requestedAt: 'asc' }, { id: 'asc' }],
   });
   if (pending.length === 0) return [];
@@ -80,6 +84,7 @@ export async function activatePendingBranchesTx(
       proofId: input.proofId,
       actor: input.actor,
       now,
+      ...(input.appleTransactionId ? { appleTransactionId: input.appleTransactionId } : {}),
     });
     // 0137: its own paid month covers it; the business's billing period skips its fee until then.
     await tx.seatAllocation.updateMany({ where: { id: row.id }, data: { ownPaidUntil: period.endsAt } });
