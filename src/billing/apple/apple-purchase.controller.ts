@@ -2,7 +2,7 @@ import { Body, Controller, Get, HttpCode, Post } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { Throttle } from '@nestjs/throttler';
 import { ClsService } from 'nestjs-cls';
-import { IsIn, IsString, IsUUID, Length, MaxLength, ValidateIf } from 'class-validator';
+import { ArrayMaxSize, IsArray, IsIn, IsString, IsUUID, Length, MaxLength, ValidateIf } from 'class-validator';
 import { Public } from '../../common/decorators/public.decorator';
 import { RequirePermissions } from '../../rbac/require-permissions.decorator';
 import { ApplePurchaseService } from './apple-purchase.service';
@@ -16,6 +16,10 @@ export class AppleIntentDto {
 
 export class AppleTransactionDto {
   @IsString() @MaxLength(20_000) signedTransaction!: string;
+}
+
+export class AppleRestoreDto {
+  @IsArray() @ArrayMaxSize(100) @IsString({ each: true }) @MaxLength(20_000, { each: true }) signedTransactions!: string[];
 }
 
 export class AppleNotificationDto {
@@ -52,6 +56,20 @@ export class ApplePurchaseController {
   @ApiOperation({ summary: 'Deliver a signed transaction (purchase, unfinished or restored); grants once' })
   transaction(@Body() dto: AppleTransactionDto) {
     return this.apple.submitSignedTransaction(this.cls.get<Buffer>('companyId'), dto.signedTransaction);
+  }
+
+  @Post('restore')
+  @HttpCode(200)
+  @ApiBearerAuth()
+  @RequirePermissions('settings.manage')
+  @Throttle({ default: { limit: 10, ttl: 60_000 } })
+  @ApiOperation({ summary: 'Restore: the device’s signed transactions, then Apple’s own history when configured' })
+  async restore(@Body() dto: AppleRestoreDto) {
+    const companyId = this.cls.get<Buffer>('companyId');
+    const fromDevice = await this.apple.restore(companyId, dto.signedTransactions);
+    const hasRecord = fromDevice.purchases.length > 0;
+    const fromApple = hasRecord ? await this.apple.restoreFromApple(companyId) : null;
+    return { device: fromDevice.results, apple: fromApple ? { available: fromApple.available, results: fromApple.results } : null, purchases: fromApple?.purchases ?? fromDevice.purchases };
   }
 
   @Get('transactions')

@@ -50,13 +50,13 @@ function world(intent: Record<string, unknown> | null = {}) {
   const db: Record<string, any> = {
     appleTransaction: {
       findUnique: jest.fn(async ({ where }: { where: { transactionId: string } }) => transactions.get(where.transactionId) ?? null),
-      findUniqueOrThrow: jest.fn(async ({ where }: { where: { transactionId: string } }) => transactions.get(where.transactionId)!),
+      findUniqueOrThrow: jest.fn(async ({ where }: { where: { transactionId?: string; id?: Buffer } }) => (where.id ? [...transactions.values()].find((v) => v.id.equals(where.id!)) : transactions.get(where.transactionId!))!),
       create: jest.fn(async ({ data }: { data: { transactionId: string; status: string; rejectReason?: string; companyId: Buffer | null; id: Buffer } }) => {
         if (transactions.has(data.transactionId)) throw new Prisma.PrismaClientKnownRequestError('dup', { code: 'P2002', clientVersion: 'x' });
         transactions.set(data.transactionId, { status: data.status, rejectReason: data.rejectReason ?? null, companyId: data.companyId, id: data.id });
       }),
-      update: jest.fn(async ({ where, data }: { where: { id: Buffer }; data: { status: string } }) => {
-        for (const v of transactions.values()) if (v.id.equals(where.id)) v.status = data.status;
+      update: jest.fn(async ({ where, data }: { where: { id: Buffer }; data: { status: string; rejectReason?: string | null } }) => {
+        for (const v of transactions.values()) if (v.id.equals(where.id)) Object.assign(v, data);
       }),
     },
     applePurchaseIntent: {
@@ -65,6 +65,8 @@ function world(intent: Record<string, unknown> | null = {}) {
         intents[0].usedAt = data.usedAt;
       }),
     },
+    branch: { findFirst: jest.fn(async () => ({ id: branchId })) },
+    $queryRaw: jest.fn(async () => []),
     branchPeriod: { updateMany: jest.fn(async () => ({ count: 1 })) },
     subscription: { findFirst: jest.fn(async () => ({ id: Buffer.alloc(16, 9) })) },
     $transaction: jest.fn(async (fn: (t: unknown) => unknown): Promise<unknown> => fn(db)),
@@ -112,8 +114,6 @@ describe('a verified Apple transaction', () => {
     ['no token at all', world(), tx({ appAccountToken: null }), 'no_account_token'],
     ['a product other than the intent’s', world(), tx({ productId: 'mr.tsxmr.dukanerp.store.both.3m' }), 'product_mismatch'],
     ['a product outside the catalogue', world(), tx({ productId: 'mr.tsxmr.dukanerp.store.electronics.6m' }), 'unknown_product'],
-    ['bought after the intent expired', world(), tx({ purchaseDate: new Date('2026-12-10T00:00:00Z') }), 'intent_expired'],
-    ['an intent already used by another purchase', world({ usedAt: NOW }), tx(), 'intent_used'],
     ['already revoked when it arrives', world(), tx({ revocationDate: NOW }), 'revoked_before_grant'],
   ])('%s: recorded as rejected, nothing granted', async (_what, w, t, reason) => {
     await expect(w.service.recordTransaction(t)).resolves.toMatchObject({ status: 'rejected', rejectReason: reason });
@@ -121,9 +121,35 @@ describe('a verified Apple transaction', () => {
     expect(w.transactions.get(t.transactionId)?.status).toBe('rejected');
   });
 
-  it('another business’s purchase is refused to the caller', async () => {
+  it('another business’s purchase is never granted to the caller, and its details are not disclosed', async () => {
     const w = world();
-    await expect(w.service.submitSignedTransaction(Buffer.alloc(16, 7), 'jws')).rejects.toThrow('transaction_not_yours');
+    await expect(w.service.submitSignedTransaction(Buffer.alloc(16, 7), 'jws')).resolves.toEqual({ status: 'not_yours', fresh: false });
+    expect(w.branches.applyPaidTx).toHaveBeenCalledWith(w.db, expect.objectContaining({ companyId }));
+  });
+});
+
+describe('a purchase delivered late (docs/123 §Late purchases)', () => {
+  it('charged days after its intent expired (Ask to Buy, pending payment, app killed): still granted, once', async () => {
+    const w = world();
+    const late = tx({ purchaseDate: new Date('2026-12-14T00:00:00Z') });
+    await expect(w.service.recordTransaction(late)).resolves.toMatchObject({ status: 'granted', fresh: true });
+    await expect(w.service.recordTransaction(late)).resolves.toMatchObject({ status: 'granted', fresh: false });
+    expect(w.branches.applyPaidTx).toHaveBeenCalledTimes(1);
+  });
+  it('a second charge on an already-used intent is a separate payment: granted as one, each once', async () => {
+    const w = world({ usedAt: NOW });
+    await w.service.recordTransaction(tx({ transactionId: 'A' }));
+    await w.service.recordTransaction(tx({ transactionId: 'B' }));
+    await w.service.recordTransaction(tx({ transactionId: 'B' }));
+    expect(w.branches.applyPaidTx).toHaveBeenCalledTimes(2);
+  });
+  it('a rejection is never final: once its intent can be found, the next delivery grants it', async () => {
+    const w = world(null);
+    await expect(w.service.recordTransaction(tx())).resolves.toMatchObject({ status: 'rejected', rejectReason: 'no_intent' });
+    w.intents.push({ id: intentId, companyId, appAccountToken: TOKEN, productId: 'mr.tsxmr.dukanerp.store.electronics.3m', targetKind: 'store', targetId: branchId, months: 3, expiresAt: NOW, usedAt: null });
+    await expect(w.service.recordTransaction(tx())).resolves.toMatchObject({ status: 'granted', fresh: true });
+    expect(w.transactions.size).toBe(1);
+    expect(w.branches.applyPaidTx).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -142,5 +168,19 @@ describe('a refund', () => {
     await w.service.recordRefund('2000000123', NOW);
     await expect(w.service.recordRefundReversed('2000000123')).resolves.toBe('reinstated');
     expect(w.transactions.get('2000000123')?.status).toBe('granted');
+  });
+});
+
+describe('Sandbox purchases on the production server (App Review, docs/124 §3)', () => {
+  const { sandboxRefused } = jest.requireActual('./apple-purchase.service');
+  const id = Buffer.alloc(16, 1);
+  const uuid = '01010101-0101-0101-0101-010101010101';
+  it('a development or staging server accepts Sandbox as usual', () => {
+    expect(sandboxRefused('Sandbox', id, { APPLE_ENVIRONMENT: 'Sandbox' })).toBe(false);
+  });
+  it('production refuses Sandbox, except for the listed review business; Production purchases always pass', () => {
+    expect(sandboxRefused('Sandbox', id, { APPLE_ENVIRONMENT: 'Production' })).toBe(true);
+    expect(sandboxRefused('Sandbox', id, { APPLE_ENVIRONMENT: 'Production', APPLE_SANDBOX_COMPANY_IDS: `x, ${uuid.toUpperCase()}` })).toBe(false);
+    expect(sandboxRefused('Production', id, { APPLE_ENVIRONMENT: 'Production' })).toBe(false);
   });
 });

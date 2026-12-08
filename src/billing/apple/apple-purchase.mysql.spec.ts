@@ -125,7 +125,7 @@ suite('Apple purchases on MySQL', () => {
     const product = storeProductId('electronics', 1);
     const { appAccountToken } = await apple.createIntent(a.id, a.owner, product, { kind: 'store', branchId: binToUuid(a.first) });
     signed.set('jws-x', purchase(appAccountToken, product));
-    await expect(apple.submitSignedTransaction(b.id, 'jws-x')).rejects.toThrow('transaction_not_yours');
+    await expect(apple.submitSignedTransaction(b.id, 'jws-x')).resolves.toEqual({ status: 'not_yours', fresh: false });
     expect(await root.branchPeriod.count({ where: { branchId: b.first, source: 'apple' } })).toBe(0);
   });
 
@@ -142,5 +142,91 @@ suite('Apple purchases on MySQL', () => {
     signed.set('reversed', { ...refund, notificationUUID: randomUUID(), notificationType: 'REFUND_REVERSED' });
     await expect(apple.handleNotification('reversed')).resolves.toEqual({ outcome: 'reinstated' });
     expect((await root.branchPeriod.findFirstOrThrow({ where: { appleTransactionId: t.transactionId } })).refundedAt).toBeNull();
+  });
+
+  it('late delivery: charged five days after the intent expired (Ask to Buy, app killed) — granted once, to the intent’s store', async () => {
+    const b = await business();
+    const product = storeProductId('electronics', 1);
+    const { appAccountToken, expiresAt } = await apple.createIntent(b.id, b.owner, product, { kind: 'store', branchId: binToUuid(b.first) });
+    const late = purchase(appAccountToken, product, { purchaseDate: new Date(new Date(expiresAt).getTime() + 5 * 86_400_000) });
+    await expect(apple.recordTransaction(late)).resolves.toMatchObject({ status: 'granted', fresh: true });
+    await expect(apple.recordTransaction(late)).resolves.toMatchObject({ status: 'granted', fresh: false });
+    expect(await root.branchPeriod.count({ where: { branchId: b.first, source: 'apple' } })).toBe(1);
+  });
+
+  it('a store request opened by a website payment before Apple delivered: the charge still goes to that store, once', async () => {
+    const b = await business();
+    const sub = await root.subscription.findFirstOrThrow({ where: { companyId: b.id } });
+    const requestId = newUuidV7Bin();
+    await root.seatAllocation.create({ data: { id: requestId, companyId: b.id, subscriptionId: sub.id, kind: 'store', status: 'pending_payment', label: 'Tarhil', activityTo: 'electronics', monthlyAmount: 600, requestedBy: 'spec' } });
+    const product = storeProductId('electronics', 1);
+    const { appAccountToken } = await apple.createIntent(b.id, b.owner, product, { kind: 'store_request', requestId: binToUuid(requestId) });
+    // Meanwhile the Owner paid on the website (Bankily) and the request opened.
+    const { activatePendingBranchesTx } = await import('../../platform/branch-activation');
+    await root.$transaction((tx) => activatePendingBranchesTx(tx, { companyId: b.id, subscriptionId: sub.id, paymentId: null, proofId: newUuidV7Bin(), months: 1, actor: 'spec', reference: 'Bankily', now, branches }));
+    const opened = await root.seatAllocation.findUniqueOrThrow({ where: { id: requestId } });
+    const t = purchase(appAccountToken, product);
+    await expect(apple.recordTransaction(t)).resolves.toMatchObject({ status: 'granted' });
+    const periods = await root.branchPeriod.findMany({ where: { branchId: opened.branchId! }, orderBy: { startsAt: 'asc' } });
+    expect(periods.map((p) => p.source)).toEqual(['payment', 'apple']);
+    expect(periods[1].startsAt.getTime()).toBe(periods[0].endsAt!.getTime());
+  });
+
+  describe('restore (docs/123 §Restore)', () => {
+    async function bought() {
+      const b = await business();
+      const product = storeProductId('electronics', 3);
+      const { appAccountToken } = await apple.createIntent(b.id, b.owner, product, { kind: 'store', branchId: binToUuid(b.first) });
+      const t = purchase(appAccountToken, product);
+      const jws = `jws-` + t.transactionId;
+      signed.set(jws, t);
+      await apple.submitSignedTransaction(b.id, jws);
+      return { b, t, jws };
+    }
+    const access = async (companyId: Buffer, branchId: Buffer) => (await branches.stateOf(companyId, branchId))?.state;
+
+    it('reinstall, another device, or signing back in: access is on the account — unchanged, nothing to restore', async () => {
+      const { b } = await bought();
+      const before = await access(b.id, b.first);
+      // A new device has no StoreKit transactions to send; the server already knows.
+      const r = await apple.restore(b.id, []);
+      expect(r.results).toEqual([]);
+      expect(r.purchases).toHaveLength(1);
+      expect(await access(b.id, b.first)).toBe(before);
+    });
+
+    it('restoring the same transactions again grants nothing more', async () => {
+      const { b, jws, t } = await bought();
+      const r = await apple.restore(b.id, [jws, jws]);
+      expect(r.results.map((x) => [x.status, x.fresh])).toEqual([['granted', false], ['granted', false]]);
+      expect(await root.branchPeriod.count({ where: { appleTransactionId: t.transactionId } })).toBe(1);
+    });
+
+    it('another business’s transactions in a restore are reported only as not_yours, and grant nothing', async () => {
+      const { jws, t } = await bought();
+      const other = await business();
+      const r = await apple.restore(other.id, [jws, 'forged']);
+      expect(r.results[0]).toEqual({ status: 'not_yours', fresh: false });
+      expect(r.results[1].status).not.toBe('granted');
+      expect(r.purchases).toEqual([]);
+      expect(await root.branchPeriod.count({ where: { branchId: other.first, source: 'apple' } })).toBe(0);
+      expect(await root.branchPeriod.count({ where: { appleTransactionId: t.transactionId } })).toBe(1);
+    });
+
+    it('Apple’s history: anchored on this business’s own record, it recovers a purchase the device lost', async () => {
+      const { b, t } = await bought();
+      // A second purchase of the same product that never reached us (StoreKit keeps only the latest one).
+      const { appAccountToken } = await apple.createIntent(b.id, b.owner, t.productId, { kind: 'store', branchId: binToUuid(b.first) });
+      const lost = purchase(appAccountToken, t.productId);
+      signed.set('h-1', t);
+      signed.set('h-2', lost);
+      const withHistory = new ApplePurchaseService(db, branches, verifier, clock as never, { signedTransactionsOf: async (anchor: string) => (anchor === t.transactionId ? ['h-1', 'h-2'] : []) });
+      const r = await withHistory.restoreFromApple(b.id);
+      expect(r.results.map((x) => [x.status, x.fresh])).toEqual([['granted', false], ['granted', true]]);
+      expect(await root.branchPeriod.count({ where: { branchId: b.first, source: 'apple' } })).toBe(2);
+      // A business with no Apple purchase on record cannot ask about anyone’s history.
+      const other = await business();
+      await expect(withHistory.restoreFromApple(other.id)).rejects.toThrow('no_apple_purchase_on_record');
+    });
   });
 });
