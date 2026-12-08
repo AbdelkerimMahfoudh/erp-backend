@@ -32,6 +32,8 @@ export interface BranchStatus {
   trialEndsAt: string | null;
   paidUntil: string | null;
   complimentaryUntil: string | null;
+  /** 0140: Apple Sandbox access (App Review), shown apart from paid time. */
+  sandboxUntil: string | null;
   /** 0139: what the store does — the App Store product that renews it. */
   activity: 'electronics' | 'money_agent' | 'both';
   graceEndsAt: string | null;
@@ -163,6 +165,7 @@ export class BranchEntitlementService {
         trialEndsAt: s.facts?.trialEndsAt?.toISOString() ?? null,
         paidUntil: s.facts?.paidUntil?.toISOString() ?? null,
         complimentaryUntil: s.facts?.complimentaryUntil?.toISOString() ?? null,
+        sandboxUntil: s.facts?.sandboxUntil?.toISOString() ?? null,
         graceEndsAt: s.graceEndsAt?.toISOString() ?? null,
       });
     }
@@ -187,9 +190,10 @@ export class BranchEntitlementService {
    */
   async applyPaidTx(
     tx: Prisma.TransactionClient,
-    input: { companyId: Buffer; branchId: Buffer; months: number; amount: number | null; paymentId: Buffer | null; proofId: Buffer | null; actor: string; now: Date; appleTransactionId?: string },
+    input: { companyId: Buffer; branchId: Buffer; months: number; amount: number | null; paymentId: Buffer | null; proofId: Buffer | null; actor: string; now: Date; appleTransactionId?: string; sandbox?: { maxUntil: Date } },
   ): Promise<{ applied: boolean; startsAt: Date; endsAt: Date }> {
     const { companyId, branchId, now } = input;
+    if (input.sandbox) return this.applySandboxTx(tx, { companyId, branchId, months: input.months, now, maxUntil: input.sandbox.maxUntil });
     const prior = input.appleTransactionId
       ? await tx.branchPeriod.findFirst({ where: { appleTransactionId: input.appleTransactionId } })
       : input.proofId
@@ -224,6 +228,26 @@ export class BranchEntitlementService {
       },
     });
     await this.syncCompanyEnd(tx, companyId);
+    return { applied: true, startsAt, endsAt };
+  }
+
+  /**
+   * 0140: an Apple Sandbox purchase on the production server (App Review). Opens the store through `sandbox_until` only:
+   * no paid period, no change to `paid_until` or the business's period end, and capped at `maxUntil`. Exactly-once is
+   * the caller's (the Apple transaction row, written in the same transaction).
+   */
+  private async applySandboxTx(tx: Prisma.TransactionClient, input: { companyId: Buffer; branchId: Buffer; months: number; now: Date; maxUntil: Date }) {
+    const { companyId, branchId, now } = input;
+    await tx.$queryRaw(Prisma.sql`SELECT id FROM branch_entitlements WHERE branch_id = ${branchId} FOR UPDATE`);
+    const row = await tx.branchEntitlement.findUnique({ where: { branchId }, select: { sandboxUntil: true } });
+    const startsAt = row?.sandboxUntil && row.sandboxUntil > now ? row.sandboxUntil : now;
+    const wanted = addMonths(startsAt, input.months);
+    const endsAt = wanted < input.maxUntil ? wanted : input.maxUntil;
+    await tx.branchEntitlement.upsert({
+      where: { branchId },
+      create: { id: newUuidV7Bin(), companyId, branchId, sandboxUntil: endsAt },
+      update: { sandboxUntil: endsAt, version: { increment: 1 } },
+    });
     return { applied: true, startsAt, endsAt };
   }
 
@@ -311,8 +335,8 @@ export class BranchEntitlementService {
   }
 }
 
-function factsOf(r: { trialEndsAt: Date | null; paidUntil: Date | null; complimentary: boolean; complimentaryUntil: Date | null }): BranchFacts {
-  return { trialEndsAt: r.trialEndsAt, paidUntil: r.paidUntil, complimentary: r.complimentary, complimentaryUntil: r.complimentaryUntil };
+function factsOf(r: { trialEndsAt: Date | null; paidUntil: Date | null; complimentary: boolean; complimentaryUntil: Date | null; sandboxUntil?: Date | null }): BranchFacts {
+  return { trialEndsAt: r.trialEndsAt, paidUntil: r.paidUntil, complimentary: r.complimentary, complimentaryUntil: r.complimentaryUntil, sandboxUntil: r.sandboxUntil ?? null };
 }
 
 function later(a: Date | null, b: Date | null): Date | null {

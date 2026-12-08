@@ -53,8 +53,8 @@ export function toVerified(p: JWSTransactionDecodedPayload): VerifiedTransaction
  * Without configuration it refuses every purchase (503), so a server that was never set up grants nothing.
  *
  * - `APPLE_ACCEPT_SANDBOX=1` (Production only): App Review buys with sandbox accounts against the production server, so
- *   a Sandbox-signed transaction is also verified (with Apple's sandbox settings). It is marked `sandbox`, and the
- *   purchase service grants it only to the businesses listed in `APPLE_SANDBOX_COMPANY_IDS` (docs/124 §3).
+ *   a Sandbox-signed transaction is also verified (with Apple's sandbox settings). The purchase service grants it
+ *   Sandbox access only (`sandbox_until`, capped; never paid time — docs/123 §4.5).
  */
 export class LibraryAppleVerifier implements AppleVerifier {
   private readonly verifiers: SignedDataVerifier[] = [];

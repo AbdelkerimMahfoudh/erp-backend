@@ -22,6 +22,8 @@ export interface BranchFacts {
   paidUntil: Date | null;
   complimentary: boolean;
   complimentaryUntil: Date | null;
+  /** 0140: access from Apple Sandbox purchases on production (App Review). Opens the store; never counts as paid. */
+  sandboxUntil?: Date | null;
 }
 
 /** The grace recorded (or about to be) for the branch's current paid end: granted until `endsAt`, or refused. */
@@ -53,6 +55,7 @@ export function branchState(input: BranchInputs, now: Date): BranchState {
   if (f.complimentary && (!f.complimentaryUntil || t < f.complimentaryUntil.getTime())) return 'complimentary';
   if (f.trialEndsAt && t < f.trialEndsAt.getTime()) return 'trial_active';
   if (f.paidUntil && t < f.paidUntil.getTime()) return 'active';
+  if (f.sandboxUntil && t < f.sandboxUntil.getTime()) return 'active';
   if (f.paidUntil) {
     const end = f.paidUntil.getTime();
     const recorded = input.grace && input.grace.periodEnd.getTime() === end ? input.grace : null;
@@ -79,7 +82,8 @@ export function paidPeriodStart(facts: BranchFacts | null, state: BranchState, a
   if (!facts) return approvedAt;
   // A first branch paid during its trial goes on from the trial's end: the trial is never shortened.
   if (state === 'trial_active' && facts.trialEndsAt) return later(facts.trialEndsAt, facts.paidUntil);
-  if ((state === 'active' || state === 'grace') && facts.paidUntil) return facts.paidUntil;
+  // Only a paid end that is still running (or in its grace) carries a payment on; Sandbox access never does (0140).
+  if ((state === 'active' || state === 'grace') && facts.paidUntil && facts.paidUntil.getTime() + GRACE_MS > approvedAt.getTime()) return facts.paidUntil;
   // A running grant: the paid months follow it, never overlap it.
   if (state === 'complimentary' && facts.complimentaryUntil) return later(facts.complimentaryUntil, facts.paidUntil);
   return approvedAt;

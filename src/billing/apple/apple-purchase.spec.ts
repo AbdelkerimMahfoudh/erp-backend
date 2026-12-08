@@ -171,16 +171,18 @@ describe('a refund', () => {
   });
 });
 
-describe('Sandbox purchases on the production server (App Review, docs/124 §3)', () => {
-  const { sandboxRefused } = jest.requireActual('./apple-purchase.service');
-  const id = Buffer.alloc(16, 1);
-  const uuid = '01010101-0101-0101-0101-010101010101';
-  it('a development or staging server accepts Sandbox as usual', () => {
-    expect(sandboxRefused('Sandbox', id, { APPLE_ENVIRONMENT: 'Sandbox' })).toBe(false);
+describe('how a transaction grants (docs/123 §4.5)', () => {
+  const { grantMode } = jest.requireActual('./apple-purchase.service');
+  const now = new Date('2026-12-08T00:00:00Z');
+  it('development and staging: a Sandbox purchase grants paid time, as production will', () => {
+    expect(grantMode('Sandbox', now, { APPLE_ENVIRONMENT: 'Sandbox' })).toEqual({ kind: 'paid' });
   });
-  it('production refuses Sandbox, except for the listed review business; Production purchases always pass', () => {
-    expect(sandboxRefused('Sandbox', id, { APPLE_ENVIRONMENT: 'Production' })).toBe(true);
-    expect(sandboxRefused('Sandbox', id, { APPLE_ENVIRONMENT: 'Production', APPLE_SANDBOX_COMPANY_IDS: `x, ${uuid.toUpperCase()}` })).toBe(false);
-    expect(sandboxRefused('Production', id, { APPLE_ENVIRONMENT: 'Production' })).toBe(false);
+  it('production: a real purchase grants paid time', () => {
+    expect(grantMode('Production', now, { APPLE_ENVIRONMENT: 'Production', APPLE_ACCEPT_SANDBOX: '1' })).toEqual({ kind: 'paid' });
+  });
+  it('production: a Sandbox purchase is refused unless accepted, then grants capped Sandbox access only', () => {
+    expect(grantMode('Sandbox', now, { APPLE_ENVIRONMENT: 'Production' })).toEqual({ kind: 'refused' });
+    expect(grantMode('Sandbox', now, { APPLE_ENVIRONMENT: 'Production', APPLE_ACCEPT_SANDBOX: '1' })).toEqual({ kind: 'sandbox', maxUntil: new Date('2026-12-22T00:00:00Z') });
+    expect(grantMode('Sandbox', now, { APPLE_ENVIRONMENT: 'Production', APPLE_ACCEPT_SANDBOX: '1', APPLE_SANDBOX_MAX_DAYS: '3' })).toEqual({ kind: 'sandbox', maxUntil: new Date('2026-12-11T00:00:00Z') });
   });
 });

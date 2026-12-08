@@ -6717,6 +6717,8 @@ model BranchEntitlement {
   paidUntil          DateTime? @map("paid_until") @db.DateTime(6)
   complimentary      Boolean   @default(false)
   complimentaryUntil DateTime? @map("complimentary_until") @db.DateTime(6)
+  /// 0140: access from Apple Sandbox purchases on production (App Review). Never paid time: billing never reads it.
+  sandboxUntil       DateTime? @map("sandbox_until") @db.DateTime(6)
   version            Int       @default(0) @db.UnsignedInt
   createdAt          DateTime  @default(now()) @map("created_at") @db.DateTime(6)
   updatedAt          DateTime  @default(now()) @updatedAt @map("updated_at") @db.DateTime(6)

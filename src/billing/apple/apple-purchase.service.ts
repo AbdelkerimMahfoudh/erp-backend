@@ -13,11 +13,20 @@ import { APPLE_HISTORY, type AppleHistory } from './apple-history';
 /** How long the app may START a purchase with an intent's token. It never limits delivery: a charge Apple makes later (Ask to Buy, pending payment, app killed) is still granted. */
 export const INTENT_TTL_MS = 24 * 60 * 60_000;
 
-/** On a production server (`APPLE_ENVIRONMENT=Production`), Sandbox grants only to `APPLE_SANDBOX_COMPANY_IDS`. */
-export function sandboxRefused(environment: string, companyId: Buffer, env: NodeJS.ProcessEnv = process.env): boolean {
-  if (env.APPLE_ENVIRONMENT !== 'Production' || environment !== 'Sandbox') return false;
-  const allowed = (env.APPLE_SANDBOX_COMPANY_IDS ?? '').split(',').map((x) => x.trim().toLowerCase()).filter(Boolean);
-  return !allowed.includes(binToUuid(companyId).toLowerCase());
+/** Longest Sandbox access a store can hold on production, from now (App Review needs days, not months). */
+export const SANDBOX_MAX_DAYS_DEFAULT = 14;
+
+/**
+ * How a transaction grants (docs/123 §4.5). On a development or staging server (`APPLE_ENVIRONMENT=Sandbox`) a Sandbox
+ * purchase is the real thing under test: it grants paid time like production would. On the production server a Sandbox
+ * purchase (App Review, TestFlight) costs nothing, so it grants **Sandbox access** only: `sandbox_until`, capped at
+ * `APPLE_SANDBOX_MAX_DAYS` from now, never paid time. Production refuses Sandbox altogether unless APPLE_ACCEPT_SANDBOX=1.
+ */
+export function grantMode(environment: string, now: Date, env: NodeJS.ProcessEnv = process.env): { kind: 'paid' } | { kind: 'sandbox'; maxUntil: Date } | { kind: 'refused' } {
+  if (env.APPLE_ENVIRONMENT !== 'Production' || environment !== 'Sandbox') return { kind: 'paid' };
+  if (env.APPLE_ACCEPT_SANDBOX !== '1') return { kind: 'refused' };
+  const days = Number(env.APPLE_SANDBOX_MAX_DAYS) > 0 ? Number(env.APPLE_SANDBOX_MAX_DAYS) : SANDBOX_MAX_DAYS_DEFAULT;
+  return { kind: 'sandbox', maxUntil: new Date(now.getTime() + days * 86_400_000) };
 }
 
 export type IntentTarget = { kind: 'store'; branchId: string } | { kind: 'store_request'; requestId: string } | { kind: 'seat'; branchId: string };
@@ -189,9 +198,9 @@ export class ApplePurchaseService {
     const intent = await tx.applePurchaseIntent.findUnique({ where: { appAccountToken: t.appAccountToken.toLowerCase() } });
     if (!intent) return reject('no_intent');
     if (intent.productId !== t.productId) return reject('product_mismatch', intent.id, intent.companyId);
-    // A Sandbox purchase costs nothing. On the production server it is accepted only for the App Review business
-    // (docs/124 §3); anyone else (a TestFlight tester) gets nothing from it. Rejected, so retried if the list changes.
-    if (sandboxRefused(t.environment, intent.companyId)) return reject('sandbox_not_allowed', intent.id, intent.companyId);
+    const mode = grantMode(t.environment, now);
+    if (mode.kind === 'refused') return reject('sandbox_not_accepted', intent.id, intent.companyId);
+    const sandbox = mode.kind === 'sandbox' ? { sandbox: { maxUntil: mode.maxUntil } } : {};
     // No expiry check here (docs/123 §Late purchases): `expiresAt` limits how long the app may START a purchase with a
     // token, not when Apple may deliver the charge. Ask to Buy approvals, pending payments, a killed app and a phone
     // offline for days all deliver after it, with Apple's purchaseDate as the charge date. Nor is a second charge on an
@@ -199,7 +208,7 @@ export class ApplePurchaseService {
 
     const actor = `apple:${t.transactionId}`;
     const paid = (branchId: Buffer) =>
-      this.branches.applyPaidTx(tx, { companyId: intent.companyId, branchId, months: intent.months, amount: null, paymentId: null, proofId: null, actor, now, appleTransactionId: t.transactionId });
+      this.branches.applyPaidTx(tx, { companyId: intent.companyId, branchId, months: intent.months, amount: null, paymentId: null, proofId: null, actor, now, appleTransactionId: t.transactionId, ...sandbox });
 
     if (intent.targetKind === 'store') {
       const store = await tx.branch.findFirst({ where: { id: intent.targetId, companyId: intent.companyId, type: 'store' }, select: { id: true } });
@@ -212,7 +221,7 @@ export class ApplePurchaseService {
         if (!sub) return reject('no_subscription', intent.id, intent.companyId);
         const opened = await activatePendingBranchesTx(tx, {
           companyId: intent.companyId, subscriptionId: sub.id, paymentId: null, proofId: null, months: intent.months, actor,
-          reference: `Apple ${t.transactionId}`, now, branches: this.branches, onlyRequestId: intent.targetId, appleTransactionId: t.transactionId,
+          reference: `Apple ${t.transactionId}`, now, branches: this.branches, onlyRequestId: intent.targetId, appleTransactionId: t.transactionId, ...sandbox,
         });
         if (opened.length === 0) return reject('request_not_opened', intent.id, intent.companyId);
       } else if (request?.status === 'paid' && request.branchId) {
