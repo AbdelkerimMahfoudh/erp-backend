@@ -229,4 +229,99 @@ suite('Apple purchases on MySQL', () => {
       await expect(withHistory.restoreFromApple(other.id)).rejects.toThrow('no_apple_purchase_on_record');
     });
   });
+
+  it('terminated app: Apple charged, nothing ever reached our server — the device gives the first trusted transaction, then Apple history recovers the rest', async () => {
+    const b = await business();
+    const product = storeProductId('electronics', 1);
+    // Two purchases of the same product; the app was killed after each charge, before telling the server.
+    const first = purchase((await apple.createIntent(b.id, b.owner, product, { kind: 'store', branchId: binToUuid(b.first) })).appAccountToken, product);
+    const second = purchase((await apple.createIntent(b.id, b.owner, product, { kind: 'store', branchId: binToUuid(b.first) })).appAccountToken, product);
+    expect(await root.appleTransaction.count({ where: { companyId: b.id } })).toBe(0);
+    signed.set('dev-latest', second);
+    signed.set('hist-1', first);
+    signed.set('hist-2', second);
+    const asked: string[] = [];
+    const withHistory = new ApplePurchaseService(db, branches, verifier, clock as never, {
+      signedTransactionsOf: async (anchor: string) => {
+        asked.push(anchor);
+        return ['hist-1', 'hist-2'];
+      },
+    });
+    // StoreKit’s currentEntitlements holds only the LATEST transaction of the product: that is all the device can send.
+    const r = await withHistory.restoreAll(b.id, ['dev-latest']);
+    // 1. The device’s transaction is verified, matched to this business by its token, and granted: the first trusted record.
+    expect(r.device).toEqual([{ transactionId: second.transactionId, status: 'granted', fresh: true }]);
+    // 2. Apple’s history is asked, anchored on that record — never on a transaction the caller merely named.
+    expect(asked).toEqual([second.transactionId]);
+    // 3. The older purchase the device no longer shows is recovered; the latest is not granted twice.
+    expect(r.apple!.results.map((x) => [x.transactionId, x.status, x.fresh])).toEqual([
+      [first.transactionId, 'granted', true],
+      [second.transactionId, 'granted', false],
+    ]);
+    expect(await root.branchPeriod.count({ where: { branchId: b.first, source: 'apple' } })).toBe(2);
+  });
+
+  it('terminated app, and the device holds nothing either: Apple’s ONE_TIME_CHARGE notification is the first trusted transaction', async () => {
+    const b = await business();
+    const product = storeProductId('electronics', 1);
+    const t = purchase((await apple.createIntent(b.id, b.owner, product, { kind: 'store', branchId: binToUuid(b.first) })).appAccountToken, product);
+    signed.set('n-charge', { notificationUUID: randomUUID(), notificationType: 'ONE_TIME_CHARGE', environment: 'Sandbox', transaction: t });
+    await expect(apple.handleNotification('n-charge')).resolves.toEqual({ outcome: 'granted' });
+    expect((await apple.restoreAll(b.id, [])).purchases.map((x) => x.transactionId)).toEqual([t.transactionId]);
+  });
+
+  describe('Sandbox purchases on the production server (App Review; docs/123 §4.5)', () => {
+    const saved = { ...process.env };
+    afterEach(() => {
+      for (const k of ['APPLE_ENVIRONMENT', 'APPLE_ACCEPT_SANDBOX', 'APPLE_SANDBOX_MAX_DAYS']) {
+        if (saved[k] === undefined) delete process.env[k];
+        else process.env[k] = saved[k];
+      }
+    });
+    async function freshSignupWithLockedStore() {
+      const b = await business();
+      const sub = await root.subscription.findFirstOrThrow({ where: { companyId: b.id } });
+      const requestId = newUuidV7Bin();
+      await root.seatAllocation.create({ data: { id: requestId, companyId: b.id, subscriptionId: sub.id, kind: 'store', status: 'pending_payment', label: 'Review Agent', activityTo: 'money_agent', monthlyAmount: 300, requestedBy: 'spec' } });
+      return { ...b, sub, requestId };
+    }
+
+    it('a fresh sign-up buys a locked store with a sandbox account: it opens on Sandbox access, never paid time', async () => {
+      process.env.APPLE_ENVIRONMENT = 'Production';
+      process.env.APPLE_ACCEPT_SANDBOX = '1';
+      const b = await freshSignupWithLockedStore();
+      const product = storeProductId('money_agent', 12);
+      const { appAccountToken } = await apple.createIntent(b.id, b.owner, product, { kind: 'store_request', requestId: binToUuid(b.requestId) });
+      const t = purchase(appAccountToken, product);
+      await expect(apple.recordTransaction(t)).resolves.toMatchObject({ status: 'granted', fresh: true });
+      await expect(apple.recordTransaction(t)).resolves.toMatchObject({ status: 'granted', fresh: false });
+
+      const store = (await root.seatAllocation.findUniqueOrThrow({ where: { id: b.requestId } })).branchId!;
+      const ent = await root.branchEntitlement.findUniqueOrThrow({ where: { branchId: store } });
+      expect((await branches.stateOf(b.id, store))!.state).toBe('active');
+      expect(ent.paidUntil).toBeNull();
+      // Twelve months bought, fourteen days given: the cap.
+      expect(ent.sandboxUntil!.getTime()).toBe(now.getTime() + 14 * 86_400_000);
+      expect(await root.branchPeriod.count({ where: { branchId: store } })).toBe(0);
+      expect((await root.subscription.findUniqueOrThrow({ where: { id: b.sub.id } })).currentPeriodEnd?.getTime() ?? null).toBe(b.sub.currentPeriodEnd?.getTime() ?? null);
+      expect((await root.seatAllocation.findUniqueOrThrow({ where: { id: b.requestId } })).ownPaidUntil).toBeNull();
+
+      // A real payment later starts now: Sandbox days are never a base for paid time.
+      const paid = await root.$transaction((tx) => branches.applyPaidTx(tx, { companyId: b.id, branchId: store, months: 1, amount: 300, paymentId: null, proofId: newUuidV7Bin(), actor: 'spec', now }));
+      expect(paid.startsAt.getTime()).toBe(now.getTime());
+    });
+
+    it('production without APPLE_ACCEPT_SANDBOX: a Sandbox purchase grants nothing, and stays open to a later delivery', async () => {
+      process.env.APPLE_ENVIRONMENT = 'Production';
+      const b = await freshSignupWithLockedStore();
+      const product = storeProductId('money_agent', 1);
+      const { appAccountToken } = await apple.createIntent(b.id, b.owner, product, { kind: 'store_request', requestId: binToUuid(b.requestId) });
+      const t = purchase(appAccountToken, product);
+      await expect(apple.recordTransaction(t)).resolves.toMatchObject({ status: 'rejected', rejectReason: 'sandbox_not_accepted' });
+      expect((await root.seatAllocation.findUniqueOrThrow({ where: { id: b.requestId } })).status).toBe('pending_payment');
+      process.env.APPLE_ACCEPT_SANDBOX = '1';
+      await expect(apple.recordTransaction(t)).resolves.toMatchObject({ status: 'granted', fresh: true });
+    });
+  });
+
 });

@@ -64,12 +64,8 @@ export class ApplePurchaseController {
   @RequirePermissions('settings.manage')
   @Throttle({ default: { limit: 10, ttl: 60_000 } })
   @ApiOperation({ summary: 'Restore: the device’s signed transactions, then Apple’s own history when configured' })
-  async restore(@Body() dto: AppleRestoreDto) {
-    const companyId = this.cls.get<Buffer>('companyId');
-    const fromDevice = await this.apple.restore(companyId, dto.signedTransactions);
-    const hasRecord = fromDevice.purchases.length > 0;
-    const fromApple = hasRecord ? await this.apple.restoreFromApple(companyId) : null;
-    return { device: fromDevice.results, apple: fromApple ? { available: fromApple.available, results: fromApple.results } : null, purchases: fromApple?.purchases ?? fromDevice.purchases };
+  restore(@Body() dto: AppleRestoreDto) {
+    return this.apple.restoreAll(this.cls.get<Buffer>('companyId'), dto.signedTransactions);
   }
 
   @Get('transactions')

@@ -269,6 +269,18 @@ export class ApplePurchaseService {
     });
   }
 
+  /**
+   * The app's "Restore purchases": the device's transactions first — any one of them, once verified and recorded for
+   * this business, is the first trusted transaction — then Apple's history anchored on it. Works when nothing was ever
+   * saved on our server (Apple charged, the app was killed before it could tell us).
+   */
+  async restoreAll(companyId: Buffer, signedTransactions: string[]) {
+    const fromDevice = await this.restore(companyId, signedTransactions);
+    if (fromDevice.purchases.length === 0) return { device: fromDevice.results, apple: null, purchases: fromDevice.purchases };
+    const fromApple = await this.restoreFromApple(companyId);
+    return { device: fromDevice.results, apple: { available: fromApple.available, results: fromApple.results }, purchases: fromApple.purchases };
+  }
+
   /** App Store Server Notifications V2: recorded once by UUID, then acted on. */
   async handleNotification(signedPayload: string): Promise<{ outcome: string }> {
     const n = await this.verifier.verifyNotification(signedPayload);
