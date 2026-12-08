@@ -395,8 +395,8 @@ export class PlatformController {
   @Throttle(registrationThrottle('verify-start'))
   @Post('register/verify/start')
   @HttpCode(HttpStatus.OK)
-  async continueStart(@Body() dto: ContinueStartDto) {
-    return this.flow.startVerification(dto);
+  async continueStart(@Body() dto: ContinueStartDto, @Req() req: Request) {
+    return this.flow.startVerification(dto, req.ip ?? null);
   }
 
   /** Prove the code and finish, receiving one ordinary Owner session. */
