@@ -32,6 +32,8 @@ export interface BranchStatus {
   trialEndsAt: string | null;
   paidUntil: string | null;
   complimentaryUntil: string | null;
+  /** 0139: what the store does — the App Store product that renews it. */
+  activity: 'electronics' | 'money_agent' | 'both';
   graceEndsAt: string | null;
 }
 
@@ -145,7 +147,7 @@ export class BranchEntitlementService {
     const stores = await db.branch.findMany({
       where: { companyId, type: 'store', deletedAt: null },
       orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
-      select: { id: true, name: true, nameAr: true },
+      select: { id: true, name: true, nameAr: true, activity: true },
     });
     const out: BranchStatus[] = [];
     for (const b of stores) {
@@ -155,6 +157,7 @@ export class BranchEntitlementService {
         branchId: binToUuid(b.id),
         name: b.name,
         nameAr: b.nameAr,
+        activity: b.activity,
         state: s.state,
         canWrite: branchCanWrite(s.state),
         trialEndsAt: s.facts?.trialEndsAt?.toISOString() ?? null,
