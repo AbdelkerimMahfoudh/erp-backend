@@ -485,6 +485,8 @@ model Company {
   trialEligibility               TrialEligibility?
   trialClaim                     TrialClaim?
   branchEntitlements             BranchEntitlement[]
+  applePurchaseIntents ApplePurchaseIntent[]
+  appleTransactions    AppleTransaction[]
   branchPeriods                  BranchPeriod[]
   branchGraceEpisodes            BranchGraceEpisode[]
   businessDeletion               BusinessDeletion?
@@ -6733,6 +6735,8 @@ enum BranchPeriodSource {
   grant
   grandfathered
   admin
+  /// 0139: an Apple In-App Purchase (docs/123).
+  apple
 }
 
 /// 0132: one entry of a branch's history. A payment or proof extends a branch once (unique keys).
@@ -6747,8 +6751,12 @@ model BranchPeriod {
   amount         Int?               @db.UnsignedInt
   paymentId      Bytes?             @map("payment_id") @db.Binary(16)
   paymentProofId Bytes?             @map("payment_proof_id") @db.Binary(16)
+  /// 0139: the Apple transaction that granted this period; a transaction grants once.
+  appleTransactionId String? @unique(map: "ux_branch_period_apple") @map("apple_transaction_id") @db.VarChar(64)
   recordedBy     String             @map("recorded_by") @db.VarChar(160)
   note           String?            @db.VarChar(255)
+  /// 0139: set when Apple refunded the purchase behind this period.
+  refundedAt DateTime? @map("refunded_at") @db.DateTime(6)
   createdAt      DateTime           @default(now()) @map("created_at") @db.DateTime(6)
 
   company Company @relation(fields: [companyId], references: [id], map: "fk_branch_period_company")
@@ -6780,4 +6788,74 @@ model BranchGraceEpisode {
   @@unique([branchId, periodEnd], map: "ux_branch_grace_period")
   @@index([branchId, decision, startedAt], map: "ix_branch_grace_window")
   @@map("branch_grace_episodes")
+}
+
+enum ApplePurchaseTargetKind {
+  store
+  store_request
+  seat
+}
+
+/// 0139 (docs/123): what the app asked to buy, before Apple's sheet. Its token becomes the purchase's appAccountToken.
+model ApplePurchaseIntent {
+  id              Bytes                   @id @db.Binary(16)
+  companyId       Bytes                   @map("company_id") @db.Binary(16)
+  userId          Bytes                   @map("user_id") @db.Binary(16)
+  appAccountToken String                  @unique(map: "ux_apple_intent_token") @map("app_account_token") @db.Char(36)
+  productId       String                  @map("product_id") @db.VarChar(100)
+  targetKind      ApplePurchaseTargetKind @map("target_kind")
+  targetId        Bytes                   @map("target_id") @db.Binary(16)
+  months          Int                     @db.UnsignedTinyInt
+  createdAt       DateTime                @default(now()) @map("created_at") @db.DateTime(6)
+  expiresAt       DateTime                @map("expires_at") @db.DateTime(6)
+  usedAt          DateTime?               @map("used_at") @db.DateTime(6)
+
+  company Company @relation(fields: [companyId], references: [id], map: "fk_apple_intent_company")
+
+  @@index([companyId, createdAt], map: "ix_apple_intent_company")
+  @@map("apple_purchase_intents")
+}
+
+enum AppleTransactionStatus {
+  granted
+  refunded
+  rejected
+}
+
+/// 0139: one verified Apple transaction, recorded once however it arrived (app, restore, server notification).
+model AppleTransaction {
+  id                    Bytes                  @id @db.Binary(16)
+  transactionId         String                 @unique(map: "ux_apple_transaction") @map("transaction_id") @db.VarChar(64)
+  originalTransactionId String                 @map("original_transaction_id") @db.VarChar(64)
+  productId             String                 @map("product_id") @db.VarChar(100)
+  environment           String                 @db.VarChar(16)
+  appAccountToken       String?                @map("app_account_token") @db.Char(36)
+  intentId              Bytes?                 @map("intent_id") @db.Binary(16)
+  companyId             Bytes?                 @map("company_id") @db.Binary(16)
+  purchaseDate          DateTime               @map("purchase_date") @db.DateTime(6)
+  status                AppleTransactionStatus
+  rejectReason          String?                @map("reject_reason") @db.VarChar(80)
+  grantedAt             DateTime?              @map("granted_at") @db.DateTime(6)
+  refundedAt            DateTime?              @map("refunded_at") @db.DateTime(6)
+  createdAt             DateTime               @default(now()) @map("created_at") @db.DateTime(6)
+
+  company Company? @relation(fields: [companyId], references: [id], map: "fk_apple_transaction_company")
+
+  @@index([companyId, createdAt], map: "ix_apple_transaction_company")
+  @@map("apple_transactions")
+}
+
+/// 0139: each App Store Server Notification (V2), recorded once by its UUID.
+model AppleNotification {
+  id               Bytes     @id @db.Binary(16)
+  notificationUuid String    @unique(map: "ux_apple_notification") @map("notification_uuid") @db.Char(36)
+  notificationType String    @map("notification_type") @db.VarChar(40)
+  subtype          String?   @db.VarChar(40)
+  environment      String    @db.VarChar(16)
+  transactionId    String?   @map("transaction_id") @db.VarChar(64)
+  receivedAt       DateTime  @default(now()) @map("received_at") @db.DateTime(6)
+  processedAt      DateTime? @map("processed_at") @db.DateTime(6)
+  outcome          String?   @db.VarChar(40)
+
+  @@map("apple_notifications")
 }
