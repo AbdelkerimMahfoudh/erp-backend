@@ -1,7 +1,7 @@
 import { readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { BadRequestException, ServiceUnavailableException } from '@nestjs/common';
-import { Environment, SignedDataVerifier, VerificationException, type JWSTransactionDecodedPayload } from '@apple/app-store-server-library';
+import { Environment, SignedDataVerifier, VerificationException, VerificationStatus, type JWSTransactionDecodedPayload } from '@apple/app-store-server-library';
 
 export const APPLE_VERIFIER = Symbol('APPLE_VERIFIER');
 
@@ -51,31 +51,42 @@ export function toVerified(p: JWSTransactionDecodedPayload): VerifiedTransaction
  * - `APPLE_ROOT_CA_DIR`: a folder holding Apple's root certificates (AppleRootCA-G3.cer, from apple.com/certificateauthority).
  *
  * Without configuration it refuses every purchase (503), so a server that was never set up grants nothing.
+ *
+ * - `APPLE_ACCEPT_SANDBOX=1` (Production only): App Review buys with sandbox accounts against the production server, so
+ *   a Sandbox-signed transaction is also verified (with Apple's sandbox settings). It is marked `sandbox`, and the
+ *   purchase service grants it only to the businesses listed in `APPLE_SANDBOX_COMPANY_IDS` (docs/124 §3).
  */
 export class LibraryAppleVerifier implements AppleVerifier {
-  private readonly verifier: SignedDataVerifier | null;
+  private readonly verifiers: SignedDataVerifier[] = [];
 
   constructor(env: NodeJS.ProcessEnv = process.env) {
     const bundleId = env.APPLE_BUNDLE_ID;
     const dir = env.APPLE_ROOT_CA_DIR;
     const environment = env.APPLE_ENVIRONMENT === 'Production' ? Environment.PRODUCTION : Environment.SANDBOX;
     const appAppleId = env.APPLE_APP_APPLE_ID ? Number(env.APPLE_APP_APPLE_ID) : undefined;
-    if (!bundleId || !dir || (environment === Environment.PRODUCTION && !appAppleId)) {
-      this.verifier = null;
-      return;
-    }
+    if (!bundleId || !dir || (environment === Environment.PRODUCTION && !appAppleId)) return;
     const roots = readdirSync(dir).filter((f) => f.endsWith('.cer')).map((f) => readFileSync(join(dir, f)));
-    this.verifier = roots.length ? new SignedDataVerifier(roots, true, environment, bundleId, appAppleId) : null;
+    if (!roots.length) return;
+    this.verifiers.push(new SignedDataVerifier(roots, true, environment, bundleId, appAppleId));
+    if (environment === Environment.PRODUCTION && env.APPLE_ACCEPT_SANDBOX === '1') this.verifiers.push(new SignedDataVerifier(roots, true, Environment.SANDBOX, bundleId));
   }
 
-  private ready(): SignedDataVerifier {
-    if (!this.verifier) throw new ServiceUnavailableException('apple_purchases_not_configured');
-    return this.verifier;
+  /** Tries the configured environment first, then Sandbox when accepted; only a wrong environment moves on. */
+  private async each<T>(run: (v: SignedDataVerifier) => Promise<T>): Promise<T> {
+    if (!this.verifiers.length) throw new ServiceUnavailableException('apple_purchases_not_configured');
+    for (let i = 0; ; i++) {
+      try {
+        return await run(this.verifiers[i]);
+      } catch (e) {
+        if (e instanceof VerificationException && e.status === VerificationStatus.INVALID_ENVIRONMENT && i + 1 < this.verifiers.length) continue;
+        throw e;
+      }
+    }
   }
 
   async verifyTransaction(jws: string): Promise<VerifiedTransaction> {
     try {
-      return toVerified(await this.ready().verifyAndDecodeTransaction(jws));
+      return toVerified(await this.each((v) => v.verifyAndDecodeTransaction(jws)));
     } catch (e) {
       if (e instanceof VerificationException) throw new BadRequestException('apple_signature_invalid');
       throw e;
@@ -84,15 +95,14 @@ export class LibraryAppleVerifier implements AppleVerifier {
 
   async verifyNotification(signedPayload: string): Promise<VerifiedNotification> {
     try {
-      const v = this.ready();
-      const n = await v.verifyAndDecodeNotification(signedPayload);
+      const n = await this.each((v) => v.verifyAndDecodeNotification(signedPayload));
       const signed = n.data?.signedTransactionInfo;
       return {
         notificationUUID: String(n.notificationUUID),
         notificationType: String(n.notificationType),
         subtype: n.subtype ? String(n.subtype) : null,
         environment: String(n.data?.environment ?? 'Unknown'),
-        transaction: signed ? toVerified(await v.verifyAndDecodeTransaction(signed)) : null,
+        transaction: signed ? toVerified(await this.each((v) => v.verifyAndDecodeTransaction(signed))) : null,
       };
     } catch (e) {
       if (e instanceof VerificationException) throw new BadRequestException('apple_signature_invalid');
