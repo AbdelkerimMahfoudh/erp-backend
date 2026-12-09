@@ -110,6 +110,22 @@ if (email === 'smtp') {
   const rotated = val('SMTP_KEY_ROTATED_ON');
   check(/^\d{4}-\d{2}-\d{2}$/.test(rotated) && rotated > '2026-10-17', 'SMTP_KEY_ROTATED_ON must be the date (after 2026-10-17) the Brevo SMTP key was rotated: the key shared in chat that day is never reused.');
   check(val('SMTP_PASSWORD').length >= 16, 'SMTP_PASSWORD must be the rotated Brevo SMTP key.');
+  for (const name of ['SMTP_HOST', 'SMTP_PORT', 'SMTP_USERNAME', 'EMAIL_FROM_VERIFICATION'])
+    check(val(name).length > 0, `${name} must be set when EMAIL_CHANNEL is "smtp" (sign-up verification codes are sent from EMAIL_FROM_VERIFICATION).`);
+}
+
+// ── Apple In-App Purchase: Sandbox only on staging, fully configured or not at all (docs/127 §2, docs/128 §6) ─────
+const appleNames = ['APPLE_BUNDLE_ID', 'APPLE_ROOT_CA_DIR', 'APPLE_IAP_ISSUER_ID', 'APPLE_IAP_KEY_ID', 'APPLE_IAP_KEY_PATH'];
+const appleSet = appleNames.filter((n) => val(n));
+if (appleSet.length > 0 || val('APPLE_ENVIRONMENT')) {
+  check(val('APPLE_ENVIRONMENT') === 'Sandbox', 'APPLE_ENVIRONMENT must be "Sandbox" on staging: Sandbox purchases are the real thing under test here.');
+  check(!val('APPLE_ACCEPT_SANDBOX'), 'APPLE_ACCEPT_SANDBOX is for the production server only (App Review); leave it unset on staging.');
+  for (const n of appleNames) check(val(n).length > 0, `${n} must be set when Apple purchases are configured.`);
+  check(!val('APPLE_BUNDLE_ID') || val('APPLE_BUNDLE_ID') === 'mr.tsxmr.dukanerp', 'APPLE_BUNDLE_ID must be mr.tsxmr.dukanerp.');
+  check(!val('APPLE_IAP_KEY_PATH') || val('APPLE_IAP_KEY_PATH').startsWith('/run/secrets/'), 'APPLE_IAP_KEY_PATH must point into /run/secrets/: the .p8 key is a secret file, never env text.');
+  notes.push(`Apple: Sandbox · ${appleSet.length}/${appleNames.length} settings · seats ${val('APPLE_SEATS_ENABLED') === '1' ? 'on sale' : 'not on sale'} · notifications URL ${apiOrigin ?? 'https://<PUBLIC_API_ORIGIN>'}/api/v1/billing/apple/notifications`);
+} else {
+  notes.push('Apple: not configured (purchases answer 503 until it is)');
 }
 
 // ── WhatsApp: disabled, or the Cloud API in test mode, to the allowlist only ───────────────────────────────────────
