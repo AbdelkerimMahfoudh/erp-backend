@@ -70,6 +70,10 @@ services:
       UPLOAD_DIR: /app/uploads
     volumes:
       - uploads:/app/uploads
+      # Apple In-App Purchase (docs/128 §6): the .p8 key and Apple's root certificates, read-only. Empty until set up;
+      # the API then answers purchases with 503. APPLE_IAP_KEY_PATH=/run/secrets/apple/<key>.p8,
+      # APPLE_ROOT_CA_DIR=/run/secrets/apple/roots.
+      - ${STAGING_SECRETS_DIR}/apple:/run/secrets/apple:ro
     expose: ['3010']
     depends_on:
       db:
