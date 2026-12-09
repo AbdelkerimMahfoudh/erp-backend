@@ -42,7 +42,7 @@ function tx(over: Partial<VerifiedTransaction> = {}): VerifiedTransaction {
 }
 
 /** A small in-memory stand-in for the four tables the grant touches. */
-function world(intent: Record<string, unknown> | null = {}) {
+function world(intent: Record<string, unknown> | null = {}, paidUntil: Date | null = null) {
   const transactions = new Map<string, { status: string; rejectReason: string | null; companyId: Buffer | null; id: Buffer }>();
   const intents = intent
     ? [{ id: intentId, companyId, appAccountToken: TOKEN, productId: 'mr.tsxmr.dukanerp.store.electronics.3m', targetKind: 'store', targetId: branchId, months: 3, expiresAt: new Date('2026-12-09T10:00:00Z'), usedAt: null as Date | null, ...intent }]
@@ -69,6 +69,8 @@ function world(intent: Record<string, unknown> | null = {}) {
     $queryRaw: jest.fn(async () => []),
     branchPeriod: { updateMany: jest.fn(async () => ({ count: 1 })) },
     subscription: { findFirst: jest.fn(async () => ({ id: Buffer.alloc(16, 9) })) },
+    branchEntitlement: { findUnique: jest.fn(async () => ({ paidUntil })) },
+    seatAllocation: { create: jest.fn(async () => ({})) },
     $transaction: jest.fn(async (fn: (t: unknown) => unknown): Promise<unknown> => fn(db)),
   };
   const branches = { applyPaidTx: jest.fn(async () => ({ applied: true, startsAt: NOW, endsAt: NOW })) };
@@ -76,6 +78,50 @@ function world(intent: Record<string, unknown> | null = {}) {
   const service = new ApplePurchaseService(db as never, branches as never, verifier, { now: () => NOW } as never);
   return { db, branches, verifier, service, transactions, intents };
 }
+
+const SEAT = { productId: 'mr.tsxmr.dukanerp.seat.1m', targetKind: 'seat', months: 1 };
+
+describe('Apple seats (D3)', () => {
+  const saved = process.env.APPLE_SEATS_ENABLED;
+  afterEach(() => { process.env.APPLE_SEATS_ENABLED = saved; });
+
+  it('are not on sale until APPLE_SEATS_ENABLED=1', async () => {
+    delete process.env.APPLE_SEATS_ENABLED;
+    const { service } = world();
+    await expect(service.createIntent(companyId, '0193b0a0-0000-7000-8000-000000000001', 'mr.tsxmr.dukanerp.seat.1m', { kind: 'seat', branchId: '0193b0a0-0000-7000-8000-000000000002' })).rejects.toThrow('seats_not_available');
+  });
+
+  it('a seat product for a store target, or a store product for a seat, is refused', async () => {
+    process.env.APPLE_SEATS_ENABLED = '1';
+    const { service } = world();
+    await expect(service.createIntent(companyId, '0193b0a0-0000-7000-8000-000000000001', 'mr.tsxmr.dukanerp.seat.1m', { kind: 'store', branchId: '0193b0a0-0000-7000-8000-000000000002' })).rejects.toThrow('product_target_mismatch');
+    await expect(service.createIntent(companyId, '0193b0a0-0000-7000-8000-000000000001', 'mr.tsxmr.dukanerp.store.electronics.1m', { kind: 'seat', branchId: '0193b0a0-0000-7000-8000-000000000002' })).rejects.toThrow('product_target_mismatch');
+  });
+
+  it('the server refuses a duration the store’s paid coverage does not contain', async () => {
+    process.env.APPLE_SEATS_ENABLED = '1';
+    const { service } = world({}, new Date('2027-01-01T00:00:00Z'));
+    await expect(service.createIntent(companyId, '0193b0a0-0000-7000-8000-000000000001', 'mr.tsxmr.dukanerp.seat.1m', { kind: 'seat', branchId: '0193b0a0-0000-7000-8000-000000000002' })).rejects.toThrow('store_renewal_required');
+  });
+
+  it('a delivery that still fits grants one dated seat, from now for its months', async () => {
+    const { service, db } = world(SEAT, new Date('2027-06-01T00:00:00Z'));
+    await expect(service.recordTransaction(tx({ productId: SEAT.productId }))).resolves.toMatchObject({ status: 'granted', fresh: true });
+    expect(db.seatAllocation.create).toHaveBeenCalledTimes(1);
+    expect(db.seatAllocation.create.mock.calls[0][0].data).toMatchObject({
+      kind: 'seat', status: 'granted', monthlyAmount: 0, appleTransactionId: '2000000123',
+      startsAt: NOW, endsAt: new Date('2027-01-08T10:00:00Z'),
+    });
+    await expect(service.recordTransaction(tx({ productId: SEAT.productId }))).resolves.toMatchObject({ status: 'granted', fresh: false });
+    expect(db.seatAllocation.create).toHaveBeenCalledTimes(1);
+  });
+
+  it('coverage shrank before the charge arrived: held as rejected (seat_coverage_changed), nothing granted', async () => {
+    const { service, db } = world(SEAT, new Date('2026-12-20T00:00:00Z'));
+    await expect(service.recordTransaction(tx({ productId: SEAT.productId }))).resolves.toMatchObject({ status: 'rejected', rejectReason: 'seat_coverage_changed' });
+    expect(db.seatAllocation.create).not.toHaveBeenCalled();
+  });
+});
 
 describe('a verified Apple transaction', () => {
   it('grants its store period once, under its transaction id, and uses the intent', async () => {

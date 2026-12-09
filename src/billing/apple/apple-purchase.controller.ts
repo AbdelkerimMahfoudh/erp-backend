@@ -1,4 +1,4 @@
-import { Body, Controller, Get, HttpCode, Post } from '@nestjs/common';
+import { Body, Controller, Get, HttpCode, Post, Query } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { Throttle } from '@nestjs/throttler';
 import { ClsService } from 'nestjs-cls';
@@ -9,9 +9,13 @@ import { ApplePurchaseService } from './apple-purchase.service';
 
 export class AppleIntentDto {
   @IsString() @Length(10, 100) productId!: string;
-  @IsIn(['store', 'store_request']) targetKind!: 'store' | 'store_request';
-  @ValidateIf((o: AppleIntentDto) => o.targetKind === 'store') @IsUUID() branchId?: string;
+  @IsIn(['store', 'store_request', 'seat']) targetKind!: 'store' | 'store_request' | 'seat';
+  @ValidateIf((o: AppleIntentDto) => o.targetKind === 'store' || o.targetKind === 'seat') @IsUUID() branchId?: string;
   @ValidateIf((o: AppleIntentDto) => o.targetKind === 'store_request') @IsUUID() requestId?: string;
+}
+
+export class AppleSeatOffersDto {
+  @IsUUID() branchId!: string;
 }
 
 export class AppleTransactionDto {
@@ -44,8 +48,17 @@ export class ApplePurchaseController {
   @Throttle({ default: { limit: 30, ttl: 60_000 } })
   @ApiOperation({ summary: 'Reserve a purchase: returns the appAccountToken to pass to StoreKit' })
   intent(@Body() dto: AppleIntentDto) {
-    const target = dto.targetKind === 'store' ? { kind: 'store' as const, branchId: dto.branchId! } : { kind: 'store_request' as const, requestId: dto.requestId! };
+    const target =
+      dto.targetKind === 'store_request' ? { kind: 'store_request' as const, requestId: dto.requestId! } : { kind: dto.targetKind, branchId: dto.branchId! };
     return this.apple.createIntent(this.cls.get<Buffer>('companyId'), this.cls.get<string>('userId'), dto.productId, target);
+  }
+
+  @Get('seat-offers')
+  @ApiBearerAuth()
+  @RequirePermissions('settings.manage')
+  @ApiOperation({ summary: 'Extra-seat durations for one store, each with exact dates and whether the store’s paid coverage contains it' })
+  seatOffers(@Query() dto: AppleSeatOffersDto) {
+    return this.apple.seatOffers(this.cls.get<Buffer>('companyId'), dto.branchId);
   }
 
   @Post('transactions')

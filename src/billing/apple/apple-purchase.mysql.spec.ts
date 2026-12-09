@@ -5,7 +5,8 @@ import { binToUuid, newUuidV7Bin, uuidToBin } from '../../common/utils/uuid.util
 import { BranchEntitlementService } from '../../entitlement/branch-entitlement.service';
 import { addMonths } from '../../entitlement/branch-rules';
 import { RegistrationService } from '../../platform/registration.service';
-import { storeProductId } from '../apple-products';
+import { seatCensus } from '../../entitlement/seat-census';
+import { seatProductId, storeProductId } from '../apple-products';
 import { ApplePurchaseService } from './apple-purchase.service';
 import type { VerifiedNotification, VerifiedTransaction } from './apple-verifier';
 
@@ -324,4 +325,84 @@ suite('Apple purchases on MySQL', () => {
     });
   });
 
+
+  describe('extra seats (D3: one per purchase, only inside the store’s paid coverage)', () => {
+    const saved = process.env.APPLE_SEATS_ENABLED;
+    beforeEach(() => { process.env.APPLE_SEATS_ENABLED = '1'; });
+    afterAll(() => { process.env.APPLE_SEATS_ENABLED = saved; });
+
+    /** A business whose first store is paid for `months` from now, through Apple. */
+    async function paidStore(months: 1 | 3 | 12) {
+      const b = await business();
+      const product = storeProductId('electronics', months);
+      const { appAccountToken } = await apple.createIntent(b.id, b.owner, product, { kind: 'store', branchId: binToUuid(b.first) });
+      await apple.recordTransaction(purchase(appAccountToken, product));
+      const paidUntil = (await root.branchEntitlement.findUniqueOrThrow({ where: { branchId: b.first } })).paidUntil!;
+      return { ...b, paidUntil };
+    }
+
+    it('offers only the durations the paid coverage contains, with exact dates, and the server refuses the rest', async () => {
+      const b = await paidStore(3);
+      const view = await apple.seatOffers(b.id, binToUuid(b.first));
+      expect(view.available).toBe(true);
+      expect(view.paidUntil).toBe(b.paidUntil.toISOString());
+      expect(view.offers.map((o) => [o.months, o.eligible])).toEqual([[1, true], [3, true], [12, false]]);
+      expect(view.offers[0]).toMatchObject({ startsAt: now.toISOString(), endsAt: addMonths(now, 1).toISOString(), reason: null });
+      expect(view.offers[2].reason).toBe('store_renewal_required');
+      await expect(apple.createIntent(b.id, b.owner, seatProductId(12), { kind: 'seat', branchId: binToUuid(b.first) })).rejects.toThrow('store_renewal_required');
+      const ok = await apple.createIntent(b.id, b.owner, seatProductId(3), { kind: 'seat', branchId: binToUuid(b.first) });
+      expect(ok.seat).toEqual({ startsAt: now.toISOString(), endsAt: addMonths(now, 3).toISOString() });
+    });
+
+    it('a store on its trial (no paid coverage) is offered no seat', async () => {
+      const b = await business();
+      const view = await apple.seatOffers(b.id, binToUuid(b.first));
+      expect(view.offers.every((o) => !o.eligible)).toBe(true);
+      await expect(apple.createIntent(b.id, b.owner, seatProductId(1), { kind: 'seat', branchId: binToUuid(b.first) })).rejects.toThrow('store_renewal_required');
+    });
+
+    it('a seat bought through Apple: granted once, dated, never billed again, and counted only inside its term', async () => {
+      const b = await paidStore(3);
+      const { appAccountToken } = await apple.createIntent(b.id, b.owner, seatProductId(1), { kind: 'seat', branchId: binToUuid(b.first) });
+      const t = purchase(appAccountToken, seatProductId(1));
+      const results = await Promise.all([apple.recordTransaction(t), apple.recordTransaction(t)]);
+      expect(results.filter((r) => r.fresh)).toHaveLength(1);
+      await expect(apple.recordTransaction(t)).resolves.toMatchObject({ status: 'granted', fresh: false });
+
+      const seats = await root.seatAllocation.findMany({ where: { companyId: b.id, kind: 'seat' } });
+      expect(seats).toHaveLength(1);
+      expect(seats[0]).toMatchObject({ status: 'granted', monthlyAmount: 0, appleTransactionId: t.transactionId });
+      expect(seats[0].startsAt!.getTime()).toBe(now.getTime());
+      expect(seats[0].endsAt!.getTime()).toBe(addMonths(now, 1).getTime());
+      // The store's own paid time is untouched by a seat.
+      expect((await root.branchEntitlement.findUniqueOrThrow({ where: { branchId: b.first } })).paidUntil!.getTime()).toBe(b.paidUntil.getTime());
+
+      const held = async (at: Date) => (await seatCensus(root as never, b.id, at)).branches.find((l) => l.branchId === binToUuid(b.first))!.grantedSeats;
+      expect(await held(now)).toBe(1);
+      expect(await held(new Date(addMonths(now, 1).getTime() - 1))).toBe(1);
+      expect(await held(addMonths(now, 1))).toBe(0);
+      expect(await held(new Date(now.getTime() - 1))).toBe(0);
+    });
+
+    it('coverage shrank before the charge was delivered: nothing granted, held for the recovery, granted on a later delivery once it fits', async () => {
+      const b = await paidStore(1);
+      const { appAccountToken } = await apple.createIntent(b.id, b.owner, seatProductId(1), { kind: 'seat', branchId: binToUuid(b.first) });
+      // Between the sheet and the delivery, the store's paid end moved back (a refund handled by an administrator).
+      await root.branchEntitlement.update({ where: { branchId: b.first }, data: { paidUntil: new Date(now.getTime() + 10 * 86_400_000) } });
+      const t = purchase(appAccountToken, seatProductId(1));
+      await expect(apple.recordTransaction(t)).resolves.toMatchObject({ status: 'rejected', rejectReason: 'seat_coverage_changed' });
+      expect(await root.seatAllocation.count({ where: { companyId: b.id, kind: 'seat' } })).toBe(0);
+
+      // The Owner renews; the next delivery (restore or Apple's notification) grants it, once.
+      await root.branchEntitlement.update({ where: { branchId: b.first }, data: { paidUntil: addMonths(now, 2) } });
+      await expect(apple.recordTransaction(t)).resolves.toMatchObject({ status: 'granted', fresh: true });
+      expect(await root.seatAllocation.count({ where: { companyId: b.id, kind: 'seat', appleTransactionId: t.transactionId } })).toBe(1);
+    });
+
+    it('a seat purchase is never granted as store time, nor a store purchase as a seat', async () => {
+      const b = await paidStore(3);
+      await expect(apple.createIntent(b.id, b.owner, seatProductId(1), { kind: 'store', branchId: binToUuid(b.first) })).rejects.toThrow('product_target_mismatch');
+      await expect(apple.createIntent(b.id, b.owner, storeProductId('electronics', 1), { kind: 'seat', branchId: binToUuid(b.first) })).rejects.toThrow('product_target_mismatch');
+    });
+  });
 });

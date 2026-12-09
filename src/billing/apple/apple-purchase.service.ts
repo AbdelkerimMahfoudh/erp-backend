@@ -7,6 +7,7 @@ import { BranchEntitlementService } from '../../entitlement/branch-entitlement.s
 import { CLOCK, type Clock } from '../../entitlement/clock';
 import { activatePendingBranchesTx } from '../../platform/branch-activation';
 import { parseAppleProduct } from '../apple-products';
+import { seatTerm, seatTerms, type SeatTerm } from '../apple-seat-terms';
 import { APPLE_VERIFIER, type AppleVerifier, type VerifiedTransaction } from './apple-verifier';
 import { APPLE_HISTORY, type AppleHistory } from './apple-history';
 
@@ -27,6 +28,11 @@ export function grantMode(environment: string, now: Date, env: NodeJS.ProcessEnv
   if (env.APPLE_ACCEPT_SANDBOX !== '1') return { kind: 'refused' };
   const days = Number(env.APPLE_SANDBOX_MAX_DAYS) > 0 ? Number(env.APPLE_SANDBOX_MAX_DAYS) : SANDBOX_MAX_DAYS_DEFAULT;
   return { kind: 'sandbox', maxUntil: new Date(now.getTime() + days * 86_400_000) };
+}
+
+/** 0141: Apple seats go on sale only when this is set (after the late-delivery recovery is approved, docs/128 §2). */
+export function seatsEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  return env.APPLE_SEATS_ENABLED === '1';
 }
 
 export type IntentTarget = { kind: 'store'; branchId: string } | { kind: 'store_request'; requestId: string } | { kind: 'seat'; branchId: string };
@@ -50,7 +56,10 @@ export interface TransactionOutcome {
  *    (`branch_periods.apple_transaction_id` is unique). A transaction with no matching intent is recorded as rejected
  *    and grants nothing; the app then shows "contact support" rather than charging twice.
  *
- * Seats (target `seat`) are refused until decisions D3/D4 settle how a seat is dated.
+ * Seats (target `seat`, D3/D4): one seat per purchase, dated from its grant for the product's months, offered and
+ * granted only when the store's paid coverage contains the whole term (`apple-seat-terms.ts`). Selling them waits for
+ * `APPLE_SEATS_ENABLED=1` and for the approved recovery of a late delivery that no longer fits (docs/128 §2): until
+ * then such a delivery is held as `rejected` (`seat_coverage_changed`) and looked at again on every later delivery.
  */
 @Injectable()
 export class ApplePurchaseService {
@@ -62,18 +71,26 @@ export class ApplePurchaseService {
     @Optional() @Inject(APPLE_HISTORY) private readonly history: AppleHistory | null = null,
   ) {}
 
-  async createIntent(companyId: Buffer, userId: string, productId: string, target: IntentTarget): Promise<{ appAccountToken: string; expiresAt: string }> {
+  async createIntent(companyId: Buffer, userId: string, productId: string, target: IntentTarget): Promise<{ appAccountToken: string; expiresAt: string; seat?: { startsAt: string; endsAt: string } }> {
     const product = parseAppleProduct(productId);
     if (!product) throw new BadRequestException('unknown_product');
-    if (target.kind === 'seat' || product.kind === 'seat') throw new BadRequestException('seats_not_available');
+    if ((target.kind === 'seat') !== (product.kind === 'seat')) throw new BadRequestException('product_target_mismatch');
 
     let targetId: Buffer;
-    if (target.kind === 'store') {
+    let term: SeatTerm | null = null;
+    if (target.kind === 'seat' && product.kind === 'seat') {
+      if (!seatsEnabled()) throw new BadRequestException('seats_not_available');
+      targetId = uuidToBin(target.branchId);
+      const b = await this.prisma.branch.findFirst({ where: { id: targetId, companyId, type: 'store', deletedAt: null }, select: { id: true } });
+      if (!b) throw new NotFoundException('store_not_found');
+      term = seatTerm(product.months, this.clock.now(), await this.paidUntil(this.prisma, targetId));
+      if (!term.eligible) throw new BadRequestException('store_renewal_required');
+    } else if (target.kind === 'store' && product.kind === 'store') {
       targetId = uuidToBin(target.branchId);
       const b = await this.prisma.branch.findFirst({ where: { id: targetId, companyId, type: 'store', deletedAt: null }, select: { activity: true } });
       if (!b) throw new NotFoundException('store_not_found');
       if (b.activity !== product.activity) throw new BadRequestException('product_activity_mismatch');
-    } else {
+    } else if (target.kind === 'store_request' && product.kind === 'store') {
       targetId = uuidToBin(target.requestId);
       const r = await this.prisma.seatAllocation.findFirst({
         where: { id: targetId, companyId, kind: 'store', status: 'pending_payment', replacesBranchId: null },
@@ -81,6 +98,8 @@ export class ApplePurchaseService {
       });
       if (!r) throw new NotFoundException('request_not_found');
       if ((r.activityTo ?? 'electronics') !== product.activity) throw new BadRequestException('product_activity_mismatch');
+    } else {
+      throw new BadRequestException('product_target_mismatch');
     }
 
     const now = this.clock.now();
@@ -89,7 +108,32 @@ export class ApplePurchaseService {
     await this.prisma.applePurchaseIntent.create({
       data: { id: newUuidV7Bin(), companyId, userId: uuidToBin(userId), appAccountToken, productId, targetKind: target.kind, targetId, months: product.months, createdAt: now, expiresAt },
     });
-    return { appAccountToken, expiresAt: expiresAt.toISOString() };
+    return {
+      appAccountToken,
+      expiresAt: expiresAt.toISOString(),
+      ...(term ? { seat: { startsAt: term.startsAt.toISOString(), endsAt: term.endsAt.toISOString() } } : {}),
+    };
+  }
+
+  /** The seat durations for one store, each with its exact dates and whether the store's paid coverage contains it. */
+  async seatOffers(companyId: Buffer, branchId: string) {
+    const id = uuidToBin(branchId);
+    const b = await this.prisma.branch.findFirst({ where: { id, companyId, type: 'store', deletedAt: null }, select: { id: true } });
+    if (!b) throw new NotFoundException('store_not_found');
+    const paidUntil = await this.paidUntil(this.prisma, id);
+    return {
+      available: seatsEnabled(),
+      paidUntil: paidUntil?.toISOString() ?? null,
+      offers: seatTerms(this.clock.now(), paidUntil).map((t) => ({
+        months: t.months, startsAt: t.startsAt.toISOString(), endsAt: t.endsAt.toISOString(), eligible: t.eligible, reason: t.reason,
+      })),
+    };
+  }
+
+  /** The store's paid coverage: `paid_until` alone (a trial, a grant or Sandbox access is not paid coverage). */
+  private async paidUntil(db: Pick<Prisma.TransactionClient, 'branchEntitlement'>, branchId: Buffer): Promise<Date | null> {
+    const e = await db.branchEntitlement.findUnique({ where: { branchId }, select: { paidUntil: true } });
+    return e?.paidUntil ?? null;
   }
 
   /**
@@ -232,7 +276,27 @@ export class ApplePurchaseService {
         return reject('request_not_payable', intent.id, intent.companyId);
       }
     } else {
-      return reject('seats_not_available', intent.id, intent.companyId);
+      // A seat (D3): one per purchase, dated from now, and only inside the store's paid coverage as it stands now.
+      if (mode.kind === 'sandbox') return reject('seat_sandbox_not_supported', intent.id, intent.companyId);
+      const store = await tx.branch.findFirst({ where: { id: intent.targetId, companyId: intent.companyId, type: 'store', deletedAt: null }, select: { id: true } });
+      if (!store) return reject('store_not_found', intent.id, intent.companyId);
+      const sub = await tx.subscription.findFirst({ where: { companyId: intent.companyId }, select: { id: true } });
+      if (!sub) return reject('no_subscription', intent.id, intent.companyId);
+      await tx.$queryRaw(Prisma.sql`SELECT id FROM branch_entitlements WHERE branch_id = ${store.id} FOR UPDATE`);
+      const months = parseAppleProduct(intent.productId);
+      if (!months || months.kind !== 'seat') return reject('product_mismatch', intent.id, intent.companyId);
+      const term = seatTerm(months.months, now, await this.paidUntil(tx, store.id));
+      // The store's coverage changed between the sheet and the charge (a refund, a late Ask to Buy approval). Held for
+      // the approved recovery (docs/128 §2), never silently dropped: a later delivery after a renewal grants it.
+      if (!term.eligible) return reject('seat_coverage_changed', intent.id, intent.companyId);
+      await tx.seatAllocation.create({
+        data: {
+          id: newUuidV7Bin(), companyId: intent.companyId, subscriptionId: sub.id, branchId: store.id, kind: 'seat', status: 'granted',
+          monthlyAmount: 0, requestedBy: actor, requestedAt: now, confirmedBy: actor, confirmedAt: now,
+          startsAt: term.startsAt, endsAt: term.endsAt, appleTransactionId: t.transactionId,
+          reason: `Apple seat, ${term.months} month(s)`,
+        },
+      });
     }
 
     await tx.applePurchaseIntent.update({ where: { id: intent.id }, data: { usedAt: intent.usedAt ?? now } });
