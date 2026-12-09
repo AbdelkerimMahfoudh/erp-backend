@@ -646,11 +646,14 @@ export function makeTrialBillingWorld(opts: WorldOptions = {}) {
       }
       return [...by.entries()].map(([branch_hex, set]) => ({ branch_hex, n: BigInt(set.size) }));
     }
-    if (/FROM seat_allocations WHERE company_id = \? AND kind = 'seat' AND branch_id IS NOT NULL AND status IN \('paid', 'granted'\) GROUP BY branch_id, status/.test(text)) {
+    if (/FROM seat_allocations WHERE company_id = \? AND kind = 'seat' AND branch_id IS NOT NULL AND status IN \('paid', 'granted'\) AND \(ends_at IS NULL OR \(starts_at <= \? AND ends_at > \?\)\) GROUP BY branch_id, status/.test(text)) {
       const companyId = values[0] as Buffer;
       const by = new Map<string, number>();
       for (const a of t.seatAllocation) {
         if (!same(a.companyId, companyId) || a.kind !== 'seat' || !a.branchId || !['paid', 'granted'].includes(a.status)) continue;
+        // 0141: a dated (Apple) seat holds only inside its term, as the census's SQL says.
+        const at = values[1] as Date;
+        if (a.endsAt && !((a.startsAt as Date) <= at && (a.endsAt as Date) > at)) continue;
         const k = `${(a.branchId as Buffer).toString('hex').toUpperCase()}|${a.status}`;
         by.set(k, (by.get(k) ?? 0) + 1);
       }

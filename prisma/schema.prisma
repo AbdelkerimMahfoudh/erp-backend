@@ -4824,6 +4824,11 @@ model SeatAllocation {
   freeUntilAt         DateTime? @map("free_until_at") @db.DateTime(6)
   /// 0137: an additional store opened with its own paid month — the business period skips its fee in a period starting before this.
   ownPaidUntil        DateTime? @map("own_paid_until") @db.DateTime(6)
+  /// 0141: an Apple seat's own term (D3). Null for every website seat. Counts toward the limit only inside it.
+  startsAt            DateTime? @map("starts_at") @db.DateTime(6)
+  endsAt              DateTime? @map("ends_at") @db.DateTime(6)
+  /// 0141: the Apple transaction that bought this seat; a transaction grants once.
+  appleTransactionId  String?   @unique(map: "ux_seat_alloc_apple") @map("apple_transaction_id") @db.VarChar(64)
 
   /// Integer MRU per month, copied from the plan when requested. Zero for a grant.
   monthlyAmount Int    @map("monthly_amount") @db.UnsignedInt
