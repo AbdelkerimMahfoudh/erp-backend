@@ -41,10 +41,14 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci --ignore-scripts
-      # Production dependencies must carry no high or critical advisory. An
-      # accepted exception is recorded in docs/48 §7.3 with its expiry, and
-      # excluded here by name — never silenced globally.
-      - run: npm audit --omit=dev --audit-level=high
+      # Production dependencies must carry no high or critical advisory, except a
+      # reviewed entry in audit-exceptions.json matching advisory ID, package and
+      # installed version exactly (docs/127 §1). Expired, drifted or stale entries
+      # fail, and so does an audit that cannot run or returns unexpected output.
+      - name: audit gate self-test
+        run: node --test scripts/audit-gate.test.js
+      - name: production dependency gate
+        run: node scripts/audit-gate.js
       - name: development dependencies (report only)
         run: npm audit --audit-level=high || true
   build-and-test:
