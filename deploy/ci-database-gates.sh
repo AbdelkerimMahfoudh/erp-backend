@@ -163,6 +163,6 @@ echo "== 10. the 0103 real-MySQL spec (promoter codes, attribution, user invitat
 ACQUISITION_ROOT_URL=$(url root "${ROOT_PW:-}" grace_ci) ACQUISITION_APP_URL=$(url phonestore_app "$APP_PW" grace_ci) \
   npx jest --ci src/acquisition/acquisition.mysql.spec.ts
 
-echo "== 11. the per-store and Apple real-MySQL specs that no other step ran (0132-0140: branch entitlements, store requests, automatic trial, branch notices, Apple purchases), on the same disposable schema"
+echo "== 11. the per-store and Apple real-MySQL specs that no other step ran (0132-0140: branch entitlements, store requests, automatic trial, branch notices, Apple purchases), on the same disposable schema, one file at a time: three of them derive owner phones from the clock with the same +2224 prefix"
 PROVISIONING_ROOT_URL=$(url root "${ROOT_PW:-}" grace_ci) PROVISIONING_APP_URL=$(url phonestore_app "$APP_PW" grace_ci) \
-  npx jest --ci src/entitlement/branch-entitlement.mysql.spec.ts src/platform/branch-requests.mysql.spec.ts src/platform/trial/automatic-trial.mysql.spec.ts src/notices/branch-notice.mysql.spec.ts src/billing/apple/apple-purchase.mysql.spec.ts
+  npx jest --ci --runInBand src/entitlement/branch-entitlement.mysql.spec.ts src/platform/branch-requests.mysql.spec.ts src/platform/trial/automatic-trial.mysql.spec.ts src/notices/branch-notice.mysql.spec.ts src/billing/apple/apple-purchase.mysql.spec.ts
