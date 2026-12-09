@@ -42,6 +42,8 @@ const PLATFORM_REALM = [
   'PromoterCode',
   // A public registration held before anything exists (D227): no company to name.
   'RegistrationHold',
+  // Apple's signed server notifications (docs/123 §5): stored as received, before any business is matched.
+  'AppleNotification',
 ];
 
 /**
@@ -53,7 +55,8 @@ const PLATFORM_REALM = [
 const TWO_SIDED_OR_SELF = ['Company', 'StoreConnection', 'Consignment', 'ConsignmentLine', 'ConsignmentLedgerEntry'];
 
 /** A registration attempt is created before its company exists; the column is nullable for that instant only. */
-const NULLABLE_COMPANY = ['RegistrationAttempt'];
+// An Apple transaction is recorded before the business it pays for is matched (docs/123 §5): nullable until then.
+const NULLABLE_COMPANY = ['RegistrationAttempt', 'AppleTransaction'];
 
 describe('tenant scoping covers every model', () => {
   it('names every model without a company column, and nothing else', () => {
