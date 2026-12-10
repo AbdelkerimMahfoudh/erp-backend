@@ -6766,6 +6766,8 @@ model BranchPeriod {
   note           String?            @db.VarChar(255)
   /// 0139: set when Apple refunded the purchase behind this period.
   refundedAt DateTime? @map("refunded_at") @db.DateTime(6)
+  /// 0143 (D5): where an Apple refund cut this term; kept after a reversal (the restored time lives elsewhere).
+  cutAt      DateTime? @map("cut_at") @db.DateTime(6)
   createdAt      DateTime           @default(now()) @map("created_at") @db.DateTime(6)
 
   company Company @relation(fields: [companyId], references: [id], map: "fk_branch_period_company")
@@ -6846,6 +6848,12 @@ model AppleTransaction {
   rejectReason          String?                @map("reject_reason") @db.VarChar(80)
   grantedAt             DateTime?              @map("granted_at") @db.DateTime(6)
   refundedAt            DateTime?              @map("refunded_at") @db.DateTime(6)
+  /// 0143 (D5): the unused duration the latest refund removed, restored once by a reversal.
+  removedMs             BigInt?                @map("removed_ms") @db.UnsignedBigInt
+  /// 0143: reversals so far; each restores into its own (cycle, seq) segments.
+  cycle                 Int                    @default(0) @db.UnsignedInt
+  /// 0143: signed date of the latest refund/reversal notification seen — an older one arriving late is ignored.
+  lastEventAt           DateTime?              @map("last_event_at") @db.DateTime(6)
   createdAt             DateTime               @default(now()) @map("created_at") @db.DateTime(6)
 
   company Company? @relation(fields: [companyId], references: [id], map: "fk_apple_transaction_company")
@@ -6867,4 +6875,36 @@ model AppleNotification {
   outcome          String?   @db.VarChar(40)
 
   @@map("apple_notifications")
+}
+
+/// 0143 (D5): an uncovered interval before `paid_until`, left by an Apple refund. The store is not paid inside it.
+model BranchCoverageGap {
+  id                 Bytes    @id @db.Binary(16)
+  companyId          Bytes    @map("company_id") @db.Binary(16)
+  branchId           Bytes    @map("branch_id") @db.Binary(16)
+  startsAt           DateTime @map("starts_at") @db.DateTime(6)
+  endsAt             DateTime @map("ends_at") @db.DateTime(6)
+  appleTransactionId String?  @map("apple_transaction_id") @db.VarChar(64)
+  createdAt          DateTime @default(now()) @map("created_at") @db.DateTime(6)
+
+  @@index([branchId, startsAt], map: "ix_coverage_gap_branch")
+  @@map("branch_coverage_gaps")
+}
+
+/// 0143 (D5): where a refund reversal restored an Apple term's removed time. One set per (transaction, cycle).
+model AppleRestoredSegment {
+  id                 Bytes     @id @db.Binary(16)
+  companyId          Bytes     @map("company_id") @db.Binary(16)
+  branchId           Bytes     @map("branch_id") @db.Binary(16)
+  appleTransactionId String    @map("apple_transaction_id") @db.VarChar(64)
+  cycle              Int       @db.UnsignedInt
+  seq                Int       @db.UnsignedInt
+  startsAt           DateTime  @map("starts_at") @db.DateTime(6)
+  endsAt             DateTime  @map("ends_at") @db.DateTime(6)
+  cutAt              DateTime? @map("cut_at") @db.DateTime(6)
+  createdAt          DateTime  @default(now()) @map("created_at") @db.DateTime(6)
+
+  @@unique([appleTransactionId, cycle, seq], map: "ux_restored_segment")
+  @@index([branchId, startsAt], map: "ix_restored_segment_branch")
+  @@map("apple_restored_segments")
 }
