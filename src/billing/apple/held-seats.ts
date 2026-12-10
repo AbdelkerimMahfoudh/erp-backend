@@ -3,6 +3,7 @@ import { newUuidV7Bin } from '../../common/utils/uuid.util';
 import { parseAppleProduct } from '../apple-products';
 import { seatTerm, type SeatTerm } from '../apple-seat-terms';
 import { grantMode } from './grant-mode';
+import { coveredFrom } from '../../entitlement/coverage-gaps';
 
 /**
  * Held Apple seat purchases (R1, approved 2026-12-10; docs/128 §2.3, docs/129 §1).
@@ -25,9 +26,17 @@ export type CoverageKind = 'paid' | 'sandbox';
 
 type Tx = Prisma.TransactionClient;
 
-export async function coverageOf(tx: Pick<Tx, 'branchEntitlement'>, branchId: Buffer, kind: CoverageKind): Promise<Date | null> {
+/**
+ * The end of the coverage a seat starting `now` can live inside. Paid: up to the first refund gap (0143, D5) — a term
+ * never crosses one — or the paid end; none while inside a gap.
+ */
+export async function coverageOf(tx: Pick<Tx, 'branchEntitlement' | 'branchCoverageGap'>, branchId: Buffer, kind: CoverageKind, now: Date = new Date()): Promise<Date | null> {
   const e = await tx.branchEntitlement.findUnique({ where: { branchId }, select: { paidUntil: true, sandboxUntil: true } });
-  return (kind === 'sandbox' ? e?.sandboxUntil : e?.paidUntil) ?? null;
+  if (kind === 'sandbox') return e?.sandboxUntil ?? null;
+  if (!e?.paidUntil) return null;
+  const gaps = await tx.branchCoverageGap.findMany({ where: { branchId, endsAt: { gt: now } }, orderBy: { startsAt: 'asc' }, select: { startsAt: true, endsAt: true } });
+  const runs = coveredFrom(now, e.paidUntil, gaps);
+  return runs.length && runs[0].startsAt.getTime() === now.getTime() ? runs[0].endsAt : null;
 }
 
 /** Creates the dated seat. The caller has checked the term fits and holds the store's entitlement row lock. */
@@ -91,7 +100,7 @@ export async function reconsiderHeldSeatsTx(tx: Tx, input: { companyId: Buffer; 
     const mode = grantMode(h.environment, now, input.env);
     if (mode.kind === 'refused') continue;
     const kind: CoverageKind = mode.kind === 'sandbox' ? 'sandbox' : 'paid';
-    const term = seatTerm(h.months, now, await coverageOf(tx, branchId, kind), mode.kind === 'sandbox' ? mode.maxUntil : null);
+    const term = seatTerm(h.months, now, await coverageOf(tx, branchId, kind, now), mode.kind === 'sandbox' ? mode.maxUntil : null);
     if (!term.eligible) continue;
     const actor = `apple:${h.transactionId}`;
     await writeSeatTx(tx, { companyId, subscriptionId: sub.id, branchId, transactionId: h.transactionId, term, sandbox: kind === 'sandbox', actor, now });

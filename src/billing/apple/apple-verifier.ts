@@ -21,6 +21,8 @@ export interface VerifiedNotification {
   notificationType: string;
   subtype?: string | null;
   environment: string;
+  /** When Apple signed it: orders a refund and its reversal when they arrive out of order (0143). */
+  signedDate?: Date | null;
   transaction?: VerifiedTransaction | null;
 }
 
@@ -102,6 +104,7 @@ export class LibraryAppleVerifier implements AppleVerifier {
         notificationType: String(n.notificationType),
         subtype: n.subtype ? String(n.subtype) : null,
         environment: String(n.data?.environment ?? 'Unknown'),
+        signedDate: n.signedDate ? new Date(n.signedDate) : null,
         transaction: signed ? toVerified(await this.each((v) => v.verifyAndDecodeTransaction(signed))) : null,
       };
     } catch (e) {

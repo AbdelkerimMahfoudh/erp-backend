@@ -11,9 +11,10 @@ import { seatTerm, type SeatTerm } from '../apple-seat-terms';
 import { addMonths } from '../../entitlement/branch-rules';
 import { OFFER_MONTHS } from '../period-offers';
 import { grantMode, sandboxCoverageApplies, SANDBOX_MAX_DAYS_DEFAULT } from './grant-mode';
-import { coverageOf, heldSeatsOf, HELD_SEAT_REASON, reconsiderHeldSeatsTx, writeSeatTx } from './held-seats';
+import { coverageOf, heldSeatsOf, HELD_SEAT_REASON, writeSeatTx } from './held-seats';
 import { APPLE_VERIFIER, type AppleVerifier, type VerifiedTransaction } from './apple-verifier';
 import { APPLE_HISTORY, type AppleHistory } from './apple-history';
+import { refundTx, restoredOf, reversalTx, type RefundOutcome, type ReversalOutcome } from './refund-reversal';
 
 /** How long the app may START a purchase with an intent's token. It never limits delivery: a charge Apple makes later (Ask to Buy, pending payment, app killed) is still granted. */
 export const INTENT_TTL_MS = 24 * 60 * 60_000;
@@ -124,7 +125,7 @@ export class ApplePurchaseService {
     const b = await this.prisma.branch.findFirst({ where: { id, companyId, type: 'store', deletedAt: null }, select: { id: true } });
     if (!b) throw new NotFoundException('store_not_found');
     const now = this.clock.now();
-    const paidUntil = await coverageOf(this.prisma, id, 'paid');
+    const paidUntil = await coverageOf(this.prisma, id, 'paid', now);
     const terms = await this.seatTermsFor(id, now);
     const held = await heldSeatsOf(this.prisma, companyId, id);
     return {
@@ -160,7 +161,7 @@ export class ApplePurchaseService {
    * server accepting App Review's Sandbox purchases — Sandbox access with the same cap a Sandbox store gets.
    */
   private async seatTermsFor(branchId: Buffer, now: Date): Promise<Array<SeatTerm & { coverage: 'paid' | 'sandbox' | null }>> {
-    const paid = await coverageOf(this.prisma, branchId, 'paid');
+    const paid = await coverageOf(this.prisma, branchId, 'paid', now);
     const sandbox = sandboxCoverageApplies() ? await coverageOf(this.prisma, branchId, 'sandbox') : null;
     const cap = sandboxCoverageApplies() ? grantModeCap(now) : null;
     return OFFER_MONTHS.map((m) => {
@@ -321,7 +322,7 @@ export class ApplePurchaseService {
       const seat = parseAppleProduct(intent.productId);
       if (!seat || seat.kind !== 'seat') return reject('product_mismatch', intent.id, intent.companyId);
       const kind = mode.kind === 'sandbox' ? 'sandbox' : 'paid';
-      const term = seatTerm(seat.months, now, await coverageOf(tx, store.id, kind), mode.kind === 'sandbox' ? mode.maxUntil : null);
+      const term = seatTerm(seat.months, now, await coverageOf(tx, store.id, kind, now), mode.kind === 'sandbox' ? mode.maxUntil : null);
       // R1: the store's coverage changed between the sheet and the charge. Held — shown to the Owner, and granted for
       // its full term the moment the coverage allows it (held-seats.ts), or refunded.
       if (!term.eligible) return reject(HELD_SEAT_REASON, intent.id, intent.companyId);
@@ -334,40 +335,16 @@ export class ApplePurchaseService {
   }
 
   /**
-   * Apple refunded or revoked a purchase. The transaction and its period are marked refunded, once.
-   *
-   * Whether the store's paid-until date moves back is decision D5 (docs/123), still open: until it is settled the
-   * period stays in force and the refund is recorded for the administrator to act on.
+   * Apple refunded or revoked a purchase (D5 Option 1; docs/130): the unused part of its store term is removed from
+   * the refund instant — other terms keep their dates — and the removed duration is recorded for a reversal.
    */
-  async recordRefund(transactionId: string, at: Date): Promise<'refunded' | 'already' | 'unknown'> {
-    return this.prisma.$transaction(async (tx) => {
-      const row = await tx.appleTransaction.findUnique({ where: { transactionId } });
-      if (!row) return 'unknown';
-      if (row.status === 'refunded') return 'already';
-      await tx.appleTransaction.update({ where: { id: row.id }, data: { status: 'refunded', refundedAt: at } });
-      await tx.branchPeriod.updateMany({ where: { appleTransactionId: transactionId, refundedAt: null }, data: { refundedAt: at } });
-      return 'refunded';
-    });
+  async recordRefund(transactionId: string, at: Date, signedAt: Date | null = null): Promise<RefundOutcome> {
+    return this.prisma.$transaction((tx) => refundTx(tx, { transactionId, at, signedAt }));
   }
 
-  /** A refund Apple reversed: the purchase stands again. */
-  async recordRefundReversed(transactionId: string): Promise<'reinstated' | 'unknown' | 'not_refunded'> {
-    return this.prisma.$transaction(async (tx) => {
-      const row = await tx.appleTransaction.findUnique({ where: { transactionId } });
-      if (!row) return 'unknown';
-      if (row.status !== 'refunded') return 'not_refunded';
-      // Refunded while held (never granted): it goes back to held, never to granted without a seat — and is looked at
-      // again at once against the store's coverage as it stands.
-      if (!row.grantedAt && row.rejectReason === HELD_SEAT_REASON) {
-        await tx.appleTransaction.update({ where: { id: row.id }, data: { status: 'rejected', refundedAt: null } });
-        const intent = row.intentId ? await tx.applePurchaseIntent.findUnique({ where: { id: row.intentId }, select: { companyId: true, targetId: true } }) : null;
-        if (intent) await reconsiderHeldSeatsTx(tx, { companyId: intent.companyId, branchId: intent.targetId, now: this.clock.now() });
-        return 'reinstated';
-      }
-      await tx.appleTransaction.update({ where: { id: row.id }, data: { status: 'granted', refundedAt: null } });
-      await tx.branchPeriod.updateMany({ where: { appleTransactionId: transactionId }, data: { refundedAt: null } });
-      return 'reinstated';
-    });
+  /** A refund Apple reversed: exactly the removed duration comes back from now, in uncovered time first (docs/130). */
+  async recordRefundReversed(transactionId: string, signedAt: Date | null = null): Promise<ReversalOutcome> {
+    return this.prisma.$transaction((tx) => reversalTx(tx, { transactionId, now: this.clock.now(), signedAt }));
   }
 
   /**
@@ -405,10 +382,10 @@ export class ApplePurchaseService {
         break;
       case 'REFUND':
       case 'REVOKE':
-        outcome = t ? await this.recordRefund(t.transactionId, t.revocationDate ?? now) : 'no_transaction';
+        outcome = t ? await this.recordRefund(t.transactionId, t.revocationDate ?? now, n.signedDate ?? null) : 'no_transaction';
         break;
       case 'REFUND_REVERSED':
-        outcome = t ? await this.recordRefundReversed(t.transactionId) : 'no_transaction';
+        outcome = t ? await this.recordRefundReversed(t.transactionId, n.signedDate ?? null) : 'no_transaction';
         break;
       case 'TEST':
         outcome = 'test';
@@ -423,13 +400,22 @@ export class ApplePurchaseService {
   /** What this business bought through Apple, newest first: the app's "Purchases" list and support's first look. */
   async listForCompany(companyId: Buffer) {
     const rows = await this.prisma.appleTransaction.findMany({ where: { companyId }, orderBy: { createdAt: 'desc' }, take: 100 });
-    return rows.map((r) => ({
-      transactionId: r.transactionId,
-      productId: r.productId,
-      status: r.status,
-      rejectReason: r.rejectReason,
-      purchaseDate: r.purchaseDate.toISOString(),
-      intentId: r.intentId ? binToUuid(r.intentId) : null,
-    }));
+    const out = [];
+    for (const r of rows) {
+      // D5 (0143): after a reversal, the exact ranges the restored time was put in — shown as dates, one per line.
+      const restored = await restoredOf(this.prisma, r.transactionId, r.cycle);
+      out.push({
+        transactionId: r.transactionId,
+        productId: r.productId,
+        status: r.status,
+        rejectReason: r.rejectReason,
+        purchaseDate: r.purchaseDate.toISOString(),
+        intentId: r.intentId ? binToUuid(r.intentId) : null,
+        refundedAt: r.refundedAt?.toISOString() ?? null,
+        removedDays: r.removedMs === null ? null : Number(r.removedMs) / 86_400_000,
+        restored: restored.map((x) => ({ startsAt: x.startsAt.toISOString(), endsAt: x.endsAt.toISOString() })),
+      });
+    }
+    return out;
   }
 }

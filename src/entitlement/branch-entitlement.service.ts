@@ -1,4 +1,5 @@
 import { Inject, Injectable, Logger, Optional, forwardRef } from '@nestjs/common';
+import { coveredFrom } from './coverage-gaps';
 import { reconsiderHeldSeatsTx } from '../billing/apple/held-seats';
 import { EntitlementService } from './entitlement.service';
 import { Prisma } from '@prisma/client';
@@ -38,6 +39,11 @@ export interface BranchStatus {
   /** 0139: what the store does — the App Store product that renews it. */
   activity: 'electronics' | 'money_agent' | 'both';
   graceEndsAt: string | null;
+  /**
+   * 0143 (D5): the paid intervals from now, split around refund gaps. Shown as separate ranges — never one "active
+   * until" across a gap. One entry when there is no gap.
+   */
+  paidCoverage: Array<{ startsAt: string; endsAt: string }>;
 }
 
 export const BRANCH_WRITE_BLOCKED = 'BRANCH_ENTITLEMENT_WRITE_BLOCKED';
@@ -113,6 +119,7 @@ export class BranchEntitlementService {
     }
     const facts = branch.entitlement ? factsOf(branch.entitlement) : null;
     const now = this.clock.now();
+    if (facts?.paidUntil && facts.paidUntil > now) facts.gaps = await this.gapsAfter(branchId, now, db);
     // A store with no row of its own follows the business, as every store did before 0132 — a store opened outside
     // the per-branch flows is never locked by the change. The trial alone is never inherited: it is the first store's.
     if (!facts && this.business) {
@@ -168,9 +175,15 @@ export class BranchEntitlementService {
         complimentaryUntil: s.facts?.complimentaryUntil?.toISOString() ?? null,
         sandboxUntil: s.facts?.sandboxUntil?.toISOString() ?? null,
         graceEndsAt: s.graceEndsAt?.toISOString() ?? null,
+        paidCoverage: coveredFrom(this.clock.now(), s.facts?.paidUntil ?? null, s.facts?.gaps ?? []).map((c) => ({ startsAt: c.startsAt.toISOString(), endsAt: c.endsAt.toISOString() })),
       });
     }
     return out;
+  }
+
+  /** 0143: the refund gaps of a store not yet over. */
+  async gapsAfter(branchId: Buffer, now: Date, db: Db = this.prisma): Promise<Array<{ startsAt: Date; endsAt: Date }>> {
+    return db.branchCoverageGap.findMany({ where: { branchId, endsAt: { gt: now } }, orderBy: { startsAt: 'asc' }, select: { startsAt: true, endsAt: true } });
   }
 
   /** Whether at least one store of the business can write: the gate for business-wide changes. */
