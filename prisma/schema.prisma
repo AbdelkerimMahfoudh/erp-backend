@@ -4829,6 +4829,8 @@ model SeatAllocation {
   endsAt              DateTime? @map("ends_at") @db.DateTime(6)
   /// 0141: the Apple transaction that bought this seat; a transaction grants once.
   appleTransactionId  String?   @unique(map: "ux_seat_alloc_apple") @map("apple_transaction_id") @db.VarChar(64)
+  /// 0142: bought with an Apple Sandbox purchase on the production server (App Review): inside Sandbox access, never paid.
+  sandbox             Boolean   @default(false)
 
   /// Integer MRU per month, copied from the plan when requested. Zero for a grant.
   monthlyAmount Int    @map("monthly_amount") @db.UnsignedInt
