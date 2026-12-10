@@ -6,7 +6,7 @@
 //   npx ts-node scripts/local-billing-fixtures.ts --apply    # asks for one password, then makes them
 //
 // Every business is named "[TEST - simulated Apple] …": its Apple purchases are SIMULATED, never bought from Apple, and its Owner signs in with
-// <scenario>@dukan.test and the password you type (or FIXTURE_OWNER_PASSWORD).
+// <scenario>@fixtures.dukan.test and the password you type (or FIXTURE_OWNER_PASSWORD).
 // Nothing here writes a billing row by hand: registration, contact
 // verification, Apple purchases, refunds and reversals all go through the real
 // services. Only Apple's signature is skipped: the verifier hands the service
@@ -104,10 +104,13 @@ async function main(): Promise<void> {
   }
 
   async function make(s: Scenario, password: string): Promise<Biz> {
-    const email = `${s.key}@dukan.test`;
+    const email = `${s.key}@fixtures.dukan.test`;
     const made = await registration.register({
-      idempotencyKey: `local-fixture-${s.key}`, ownerName: `Test Owner ${s.key}`, businessName: s.name,
-      branchName: 'Main Store', email, password, language: 'en',
+      idempotencyKey: `local-fixture-${email}`, ownerName: `Test Owner ${s.key}`, businessName: s.name,
+      // As the app's own signup does (registration-flow.service): eligible for the free trial, which starts
+      // automatically when the Owner's contact is verified below (0131). Without it the business stays pending
+      // and the app shows "access closed" whatever its stores have paid.
+      branchName: 'Main Store', email, password, language: 'en', trialEligible: true,
     } as never);
     const id = Buffer.from(made.companyId.replace(/-/g, ''), 'hex');
     const ownerId = Buffer.from(made.ownerUserId.replace(/-/g, ''), 'hex');
@@ -176,9 +179,9 @@ async function main(): Promise<void> {
   try {
     const password = APPLY ? await readPassword() : '';
     for (const s of SCENARIOS) {
-      const email = `${s.key}@dukan.test`;
+      const email = `${s.key}@fixtures.dukan.test`;
       const exists = await prisma.user.findFirst({ where: { email }, select: { id: true } });
-      const label = `  ${s.name.padEnd(44)} ${email.padEnd(26)}`;
+      const label = `  ${s.name.padEnd(44)} ${email.padEnd(36)}`;
       if (exists) { console.log(`${label} already present — left alone`); continue; }
       if (!APPLY) { console.log(`${label} would be made: ${s.expect}`); continue; }
       const b = await make(s, password);
