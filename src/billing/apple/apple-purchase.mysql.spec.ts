@@ -529,4 +529,146 @@ suite('Apple purchases on MySQL', () => {
       expect(seat.endsAt!.getTime()).toBe(now.getTime() + 14 * DAY);
     });
   });
+  describe('D5 Option 1: a refund removes the unused time, a reversal restores exactly it into uncovered time (docs/130)', () => {
+    const saved = { ...process.env };
+    afterEach(() => {
+      for (const k of ['APP_ENV', 'APPLE_ENVIRONMENT', 'APPLE_ACCEPT_SANDBOX', 'APPLE_SEATS_ENABLED']) {
+        if (saved[k] === undefined) delete process.env[k];
+        else process.env[k] = saved[k];
+      }
+    });
+    const D = (s: string) => new Date(s.length === 10 ? s + 'T00:00:00.000Z' : s);
+    const DAY = 86_400_000;
+    // A clock the test moves: refunds and reversals happen at chosen instants (2031, after any trial).
+    let at = D('2031-01-25');
+    const clk = { now: () => at };
+    const ents = url ? new BranchEntitlementService(db, clk) : (null as never);
+    const svc = url ? new ApplePurchaseService(db, ents, verifier, clk as never) : (null as never);
+    const day = (x: Date | null | undefined) => x?.toISOString().slice(0, 10);
+
+    /** E1: paid to 1 Feb; T_A Apple 3 m 1 Feb → 1 May; T_B Bankily 1 m 1 May → 1 Jun. */
+    async function e1() {
+      at = D('2031-01-25');
+      const b = await business();
+      await root.branchEntitlement.update({ where: { branchId: b.first }, data: { paidUntil: D('2031-02-01'), trialEndsAt: null } });
+      const product = storeProductId('electronics', 3);
+      const { appAccountToken } = await svc.createIntent(b.id, b.owner, product, { kind: 'store', branchId: binToUuid(b.first) });
+      const ta = purchase(appAccountToken, product);
+      await expect(svc.recordTransaction(ta)).resolves.toMatchObject({ status: 'granted' });
+      await root.$transaction((tx) => ents.applyPaidTx(tx, { companyId: b.id, branchId: b.first, months: 1, amount: 100, paymentId: null, proofId: null, actor: 'spec', now: at }));
+      const periods = await root.branchPeriod.findMany({ where: { branchId: b.first }, orderBy: { startsAt: 'asc' } });
+      expect(periods.map((p) => [p.source, day(p.startsAt), day(p.endsAt)])).toEqual([['apple', '2031-02-01', '2031-05-01'], ['payment', '2031-05-01', '2031-06-01']]);
+      return { b, ta };
+    }
+    const ent = (b: { first: Buffer }) => root.branchEntitlement.findUniqueOrThrow({ where: { branchId: b.first } });
+    const gaps = async (b: { first: Buffer }) => (await root.branchCoverageGap.findMany({ where: { branchId: b.first }, orderBy: { startsAt: 'asc' } })).map((g) => `${day(g.startsAt)}→${day(g.endsAt)}`);
+    const segs = async (t: string, cycle: number) => (await root.appleRestoredSegment.findMany({ where: { appleTransactionId: t, cycle }, orderBy: { seq: 'asc' } })).map((g) => `${day(g.startsAt)}→${day(g.endsAt)}`);
+    const stateAt = async (b: { id: Buffer; first: Buffer }, when: Date) => { const was = at; at = when; const s = (await ents.stateOf(b.id, b.first))!.state; at = was; return s; };
+    const payment = async (b: { first: Buffer }) => (await root.branchPeriod.findFirstOrThrow({ where: { branchId: b.first, source: 'payment' } }));
+
+    it('E1: refunded before its start, reversed on 10 Feb: 10 Feb → 1 May and 1 Jun → 10 Jun; the Bankily month untouched', async () => {
+      const { b, ta } = await e1();
+      await expect(svc.recordRefund(ta.transactionId, D('2031-01-25'))).resolves.toBe('refunded');
+      expect(await gaps(b)).toEqual(['2031-02-01→2031-05-01']);
+      expect(day((await ent(b)).paidUntil)).toBe('2031-06-01');
+      expect(Number((await root.appleTransaction.findUniqueOrThrow({ where: { transactionId: ta.transactionId } })).removedMs)).toBe(89 * DAY);
+      expect(await stateAt(b, D('2031-01-30'))).toBe('active');
+      expect(await stateAt(b, D('2031-02-05'))).toBe('expired');
+      expect(await stateAt(b, D('2031-05-05'))).toBe('active');
+      // The Owner sees split coverage, never one "active until 1 Jun" across the gap.
+      at = D('2031-01-30');
+      const [status] = await ents.listForCompany(b.id);
+      expect(status.paidCoverage.map((c) => `${day(D(c.startsAt))}→${day(D(c.endsAt))}`)).toEqual(['2031-01-30→2031-02-01', '2031-05-01→2031-06-01']);
+      // A seat can never cross the gap: 1 month from 30 Jan does not fit before 1 Feb.
+      process.env.APPLE_SEATS_ENABLED = '1';
+      expect((await svc.seatOffers(b.id, binToUuid(b.first))).offers.every((o: { eligible: boolean }) => !o.eligible)).toBe(true);
+
+      at = D('2031-02-10');
+      await expect(svc.recordRefundReversed(ta.transactionId)).resolves.toBe('reinstated');
+      expect(await segs(ta.transactionId, 1)).toEqual(['2031-02-10→2031-05-01', '2031-06-01→2031-06-10']);
+      expect(await gaps(b)).toEqual(['2031-02-01→2031-02-10']);
+      expect(day((await ent(b)).paidUntil)).toBe('2031-06-10');
+      const p = await payment(b);
+      expect([day(p.startsAt), day(p.endsAt)]).toEqual(['2031-05-01', '2031-06-01']);
+      expect(await stateAt(b, D('2031-02-10'))).toBe('active');
+      // Duplicate reversal: nothing more.
+      await expect(svc.recordRefundReversed(ta.transactionId)).resolves.toBe('not_refunded');
+      expect(await root.appleRestoredSegment.count({ where: { appleTransactionId: ta.transactionId } })).toBe(2);
+    });
+
+    it('concurrent duplicate refunds and reversals act once', async () => {
+      const { b, ta } = await e1();
+      const r = await Promise.all([svc.recordRefund(ta.transactionId, at), svc.recordRefund(ta.transactionId, at), svc.recordRefund(ta.transactionId, at)]);
+      expect(r.filter((x) => x === 'refunded')).toHaveLength(1);
+      at = D('2031-02-10');
+      const v = await Promise.all([svc.recordRefundReversed(ta.transactionId), svc.recordRefundReversed(ta.transactionId), svc.recordRefundReversed(ta.transactionId)]);
+      expect(v.filter((x) => x === 'reinstated')).toHaveLength(1);
+      expect(await root.appleRestoredSegment.count({ where: { appleTransactionId: ta.transactionId } })).toBe(2);
+      expect(day((await ent(b)).paidUntil)).toBe('2031-06-10');
+    });
+
+    it('a second cycle, with a later payment between: the payment keeps its dates, the total restored never grows', async () => {
+      const { b, ta } = await e1();
+      await svc.recordRefund(ta.transactionId, at);
+      at = D('2031-02-10');
+      await svc.recordRefundReversed(ta.transactionId);
+      // Refunded again on 1 Mar: 70 days of the restored time are unused (61 to 1 May, 9 in June).
+      at = D('2031-03-01');
+      await expect(svc.recordRefund(ta.transactionId, at)).resolves.toBe('refunded');
+      expect(Number((await root.appleTransaction.findUniqueOrThrow({ where: { transactionId: ta.transactionId } })).removedMs)).toBe(70 * DAY);
+      expect(day((await ent(b)).paidUntil)).toBe('2031-06-01');
+      // A Bankily month approved on 5 Mar, inside the gap: it follows the last paid term, never on top of it.
+      at = D('2031-03-05');
+      await root.$transaction((tx) => ents.applyPaidTx(tx, { companyId: b.id, branchId: b.first, months: 1, amount: 100, paymentId: null, proofId: null, actor: 'spec', now: at }));
+      const later = await root.branchPeriod.findMany({ where: { branchId: b.first, source: 'payment' }, orderBy: { startsAt: 'asc' } });
+      expect(later.map((p) => `${day(p.startsAt)}→${day(p.endsAt)}`)).toEqual(['2031-05-01→2031-06-01', '2031-06-01→2031-07-01']);
+      // Reversed on 20 Mar: 42 days to 1 May, then 28 days after 1 Jul.
+      at = D('2031-03-20');
+      await expect(svc.recordRefundReversed(ta.transactionId)).resolves.toBe('reinstated');
+      expect(await segs(ta.transactionId, 2)).toEqual(['2031-03-20→2031-05-01', '2031-07-01→2031-07-29']);
+      expect(day((await ent(b)).paidUntil)).toBe('2031-07-29');
+      const again = await root.branchPeriod.findMany({ where: { branchId: b.first, source: 'payment' }, orderBy: { startsAt: 'asc' } });
+      expect(again.map((p) => `${day(p.startsAt)}→${day(p.endsAt)}`)).toEqual(['2031-05-01→2031-06-01', '2031-06-01→2031-07-01']);
+    });
+
+    it('reversed after another term has started: the past gap stays, the time comes back after the last term', async () => {
+      const { b, ta } = await e1();
+      // Refunded 25 Feb, during T_A: 65 days removed.
+      await svc.recordRefund(ta.transactionId, D('2031-02-25'));
+      at = D('2031-05-10'); // the Bankily month is running
+      expect(await stateAt(b, at)).toBe('active');
+      await svc.recordRefundReversed(ta.transactionId);
+      expect(await segs(ta.transactionId, 1)).toEqual(['2031-06-01→2031-08-05']);
+      expect(day((await ent(b)).paidUntil)).toBe('2031-08-05');
+      const p = await payment(b);
+      expect([day(p.startsAt), day(p.endsAt)]).toEqual(['2031-05-01', '2031-06-01']);
+    });
+
+    it('out of order: a reversal arriving before its refund makes that older refund stale (by Apple’s signed date)', async () => {
+      const { b, ta } = await e1();
+      signed.set('rev-1', { notificationUUID: randomUUID(), notificationType: 'REFUND_REVERSED', environment: 'Sandbox', signedDate: D('2031-01-26T10:00:00Z'), transaction: ta });
+      signed.set('ref-1', { notificationUUID: randomUUID(), notificationType: 'REFUND', environment: 'Sandbox', signedDate: D('2031-01-26T09:00:00Z'), transaction: { ...ta, revocationDate: D('2031-01-26T09:00:00Z') } });
+      await expect(svc.handleNotification('rev-1')).resolves.toEqual({ outcome: 'not_refunded' });
+      await expect(svc.handleNotification('ref-1')).resolves.toEqual({ outcome: 'stale' });
+      expect(await gaps(b)).toEqual([]);
+      expect((await root.appleTransaction.findUniqueOrThrow({ where: { transactionId: ta.transactionId } })).status).toBe('granted');
+    });
+
+    it('production (APP_ENV=production) never grants paid time for Sandbox, even when APPLE_ENVIRONMENT says Sandbox', async () => {
+      process.env.APP_ENV = 'production';
+      process.env.APPLE_ENVIRONMENT = 'Sandbox';
+      process.env.APPLE_SEATS_ENABLED = '1';
+      at = D('2031-01-25');
+      const b = await business();
+      await root.branchEntitlement.update({ where: { branchId: b.first }, data: { paidUntil: D('2031-06-01'), trialEndsAt: null } });
+      const product = storeProductId('electronics', 1);
+      const store = await svc.createIntent(b.id, b.owner, product, { kind: 'store', branchId: binToUuid(b.first) });
+      await expect(svc.recordTransaction(purchase(store.appAccountToken, product))).resolves.toMatchObject({ status: 'rejected' });
+      const seat = await svc.createIntent(b.id, b.owner, seatProductId(1), { kind: 'seat', branchId: binToUuid(b.first) });
+      await expect(svc.recordTransaction(purchase(seat.appAccountToken, seatProductId(1)))).resolves.toMatchObject({ status: 'rejected' });
+      expect(day((await ent(b)).paidUntil)).toBe('2031-06-01');
+      expect(await root.branchPeriod.count({ where: { branchId: b.first } })).toBe(0);
+      expect(await root.seatAllocation.count({ where: { companyId: b.id, kind: 'seat' } })).toBe(0);
+    });
+  });
 });

@@ -67,7 +67,8 @@ function world(intent: Record<string, unknown> | null = {}, paidUntil: Date | nu
     },
     branch: { findFirst: jest.fn(async () => ({ id: branchId })) },
     $queryRaw: jest.fn(async () => []),
-    branchPeriod: { updateMany: jest.fn(async () => ({ count: 1 })) },
+    branchPeriod: { updateMany: jest.fn(async () => ({ count: 1 })), findFirst: jest.fn(async () => null) },
+    branchCoverageGap: { findMany: jest.fn(async () => []) },
     subscription: { findFirst: jest.fn(async () => ({ id: Buffer.alloc(16, 9) })) },
     branchEntitlement: { findUnique: jest.fn(async () => ({ paidUntil })) },
     seatAllocation: { create: jest.fn(async () => ({})) },
@@ -205,7 +206,6 @@ describe('a refund', () => {
     await w.service.recordTransaction(tx());
     await expect(w.service.recordRefund('2000000123', NOW)).resolves.toBe('refunded');
     await expect(w.service.recordRefund('2000000123', NOW)).resolves.toBe('already');
-    expect(w.db.branchPeriod.updateMany).toHaveBeenCalledTimes(1);
     await expect(w.service.recordRefund('unknown', NOW)).resolves.toBe('unknown');
   });
   it('reversed: the purchase stands again', async () => {
@@ -214,6 +214,20 @@ describe('a refund', () => {
     await w.service.recordRefund('2000000123', NOW);
     await expect(w.service.recordRefundReversed('2000000123')).resolves.toBe('reinstated');
     expect(w.transactions.get('2000000123')?.status).toBe('granted');
+    await expect(w.service.recordRefundReversed('2000000123')).resolves.toBe('not_refunded');
+  });
+  it('out of order: a refund signed before an already-applied reversal is ignored, and the reverse', async () => {
+    const w = world();
+    await w.service.recordTransaction(tx());
+    const at = (m: number) => new Date(NOW.getTime() + m * 60_000);
+    // The reversal (signed at +10) arrives first: remembered; the refund signed at +5 arrives late and is stale.
+    await expect(w.service.recordRefundReversed('2000000123', at(10))).resolves.toBe('not_refunded');
+    await expect(w.service.recordRefund('2000000123', NOW, at(5))).resolves.toBe('stale');
+    expect(w.transactions.get('2000000123')?.status).toBe('granted');
+    // A newer refund still applies; a duplicate of an older reversal does not undo it.
+    await expect(w.service.recordRefund('2000000123', NOW, at(20))).resolves.toBe('refunded');
+    await expect(w.service.recordRefundReversed('2000000123', at(10))).resolves.toBe('stale');
+    expect(w.transactions.get('2000000123')?.status).toBe('refunded');
   });
 });
 
@@ -230,5 +244,17 @@ describe('how a transaction grants (docs/123 §4.5)', () => {
     expect(grantMode('Sandbox', now, { APPLE_ENVIRONMENT: 'Production' })).toEqual({ kind: 'refused' });
     expect(grantMode('Sandbox', now, { APPLE_ENVIRONMENT: 'Production', APPLE_ACCEPT_SANDBOX: '1' })).toEqual({ kind: 'sandbox', maxUntil: new Date('2026-12-22T00:00:00Z') });
     expect(grantMode('Sandbox', now, { APPLE_ENVIRONMENT: 'Production', APPLE_ACCEPT_SANDBOX: '1', APPLE_SANDBOX_MAX_DAYS: '3' })).toEqual({ kind: 'sandbox', maxUntil: new Date('2026-12-11T00:00:00Z') });
+  });
+  it('APP_ENV=production can never treat Sandbox as paid, whatever APPLE_ENVIRONMENT says or omits', () => {
+    for (const APPLE_ENVIRONMENT of ['Sandbox', undefined, 'sandbox', '']) {
+      for (const APPLE_ACCEPT_SANDBOX of [undefined, '1']) {
+        const env = { APP_ENV: 'production', APPLE_ENVIRONMENT, APPLE_ACCEPT_SANDBOX };
+        expect(grantMode('Sandbox', now, env).kind).toBe('refused');
+        // Misconfigured production refuses real purchases too, rather than verifying them against the wrong store.
+        expect(grantMode('Production', now, env).kind).toBe('refused');
+      }
+    }
+    expect(grantMode('Sandbox', now, { APP_ENV: 'production', APPLE_ENVIRONMENT: 'Production', APPLE_ACCEPT_SANDBOX: '1' }).kind).toBe('sandbox');
+    expect(grantMode('Sandbox', now, { APP_ENV: 'staging', APPLE_ENVIRONMENT: 'Sandbox' }).kind).toBe('paid');
   });
 });
