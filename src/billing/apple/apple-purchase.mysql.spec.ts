@@ -550,7 +550,7 @@ suite('Apple purchases on MySQL', () => {
     async function e1() {
       at = D('2031-01-25');
       const b = await business();
-      await root.branchEntitlement.update({ where: { branchId: b.first }, data: { paidUntil: D('2031-02-01'), trialEndsAt: null } });
+      await root.branchEntitlement.upsert({ where: { branchId: b.first }, create: { id: newUuidV7Bin(), companyId: b.id, branchId: b.first, paidUntil: D('2031-02-01') }, update: { paidUntil: D('2031-02-01'), trialEndsAt: null } });
       const product = storeProductId('electronics', 3);
       const { appAccountToken } = await svc.createIntent(b.id, b.owner, product, { kind: 'store', branchId: binToUuid(b.first) });
       const ta = purchase(appAccountToken, product);
@@ -660,7 +660,7 @@ suite('Apple purchases on MySQL', () => {
       process.env.APPLE_SEATS_ENABLED = '1';
       at = D('2031-01-25');
       const b = await business();
-      await root.branchEntitlement.update({ where: { branchId: b.first }, data: { paidUntil: D('2031-06-01'), trialEndsAt: null } });
+      await root.branchEntitlement.upsert({ where: { branchId: b.first }, create: { id: newUuidV7Bin(), companyId: b.id, branchId: b.first, paidUntil: D('2031-06-01') }, update: { paidUntil: D('2031-06-01'), trialEndsAt: null } });
       const product = storeProductId('electronics', 1);
       const store = await svc.createIntent(b.id, b.owner, product, { kind: 'store', branchId: binToUuid(b.first) });
       await expect(svc.recordTransaction(purchase(store.appAccountToken, product))).resolves.toMatchObject({ status: 'rejected' });
