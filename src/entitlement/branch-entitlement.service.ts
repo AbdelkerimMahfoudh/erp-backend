@@ -1,4 +1,5 @@
 import { Inject, Injectable, Logger, Optional, forwardRef } from '@nestjs/common';
+import { reconsiderHeldSeatsTx } from '../billing/apple/held-seats';
 import { EntitlementService } from './entitlement.service';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
@@ -228,6 +229,8 @@ export class BranchEntitlementService {
       },
     });
     await this.syncCompanyEnd(tx, companyId);
+    // R1: the store's paid coverage changed — any seat purchase held for it is looked at again, here and now.
+    await reconsiderHeldSeatsTx(tx, { companyId, branchId, now });
     return { applied: true, startsAt, endsAt };
   }
 
@@ -248,6 +251,7 @@ export class BranchEntitlementService {
       create: { id: newUuidV7Bin(), companyId, branchId, sandboxUntil: endsAt },
       update: { sandboxUntil: endsAt, version: { increment: 1 } },
     });
+    await reconsiderHeldSeatsTx(tx, { companyId, branchId, now });
     return { applied: true, startsAt, endsAt };
   }
 
@@ -396,6 +400,7 @@ export async function inheritCompanyTimelineTx(tx: Prisma.TransactionClient, inp
       note: 'Opened by the Super Admin: the business’s timeline.',
     },
   });
+  await reconsiderHeldSeatsTx(tx, { companyId: input.companyId, branchId: input.branchId, now: input.now });
 }
 
 export async function followCompanyTimelineTx(tx: Prisma.TransactionClient, input: { companyId: Buffer; actor: string; now: Date }): Promise<void> {
@@ -430,5 +435,6 @@ export async function followCompanyTimelineTx(tx: Prisma.TransactionClient, inpu
         note: 'The Super Admin’s decision for the business.',
       },
     });
+    await reconsiderHeldSeatsTx(tx, { companyId: input.companyId, branchId: b.id, now: input.now });
   }
 }

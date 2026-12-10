@@ -405,4 +405,128 @@ suite('Apple purchases on MySQL', () => {
       await expect(apple.createIntent(b.id, b.owner, storeProductId('electronics', 1), { kind: 'seat', branchId: binToUuid(b.first) })).rejects.toThrow('product_target_mismatch');
     });
   });
+
+  describe('held seat purchases (R1): reconsidered on every coverage change, granted once, never after a refund', () => {
+    const saved = { ...process.env };
+    beforeEach(() => { process.env.APPLE_SEATS_ENABLED = '1'; });
+    afterEach(() => {
+      for (const k of ['APPLE_SEATS_ENABLED', 'APPLE_ENVIRONMENT', 'APPLE_ACCEPT_SANDBOX', 'APPLE_SANDBOX_MAX_DAYS']) {
+        if (saved[k] === undefined) delete process.env[k];
+        else process.env[k] = saved[k];
+      }
+    });
+    const DAY = 86_400_000;
+
+    async function buyStore(b: { id: Buffer; owner: string; first: Buffer }, months: 1 | 3 | 12) {
+      const product = storeProductId('electronics', months);
+      const { appAccountToken } = await apple.createIntent(b.id, b.owner, product, { kind: 'store', branchId: binToUuid(b.first) });
+      return apple.recordTransaction(purchase(appAccountToken, product));
+    }
+    /** A seat bought while it fit, whose charge arrives after the store's paid end moved back to `shrunkTo`. */
+    async function heldSeat(months: 1 | 3 | 12, shrunkTo: Date) {
+      const b = await business();
+      await buyStore(b, 12);
+      const { appAccountToken } = await apple.createIntent(b.id, b.owner, seatProductId(months), { kind: 'seat', branchId: binToUuid(b.first) });
+      await root.branchEntitlement.update({ where: { branchId: b.first }, data: { paidUntil: shrunkTo } });
+      const t = purchase(appAccountToken, seatProductId(months));
+      await expect(apple.recordTransaction(t)).resolves.toMatchObject({ status: 'rejected', rejectReason: 'seat_coverage_changed' });
+      return { b, t };
+    }
+    const seatsOf = (b: { id: Buffer }) => root.seatAllocation.findMany({ where: { companyId: b.id, kind: 'seat' } });
+
+    it('shown at once: why it has not started, the paid end that would start it, its dates, and the refund guidance', async () => {
+      const { b, t } = await heldSeat(3, new Date(now.getTime() + 10 * DAY));
+      const view = await apple.seatOffers(b.id, binToUuid(b.first));
+      expect(view.held).toEqual([
+        expect.objectContaining({
+          transactionId: t.transactionId, months: 3, reason: 'store_coverage_too_short',
+          requiredPaidUntil: addMonths(now, 3).toISOString(),
+          wouldRun: { startsAt: now.toISOString(), endsAt: addMonths(now, 3).toISOString() },
+          refundAvailable: true, refundReminder: false,
+        }),
+      ]);
+      expect(await seatsOf(b)).toHaveLength(0);
+    });
+
+    it('a renewal through Apple grants it automatically, for its full months from that moment, exactly once', async () => {
+      const { b, t } = await heldSeat(1, new Date(now.getTime() + 10 * DAY));
+      // Renewal: the store's paid end now reaches past a full month from now. No redelivery of the seat purchase.
+      await root.branchEntitlement.update({ where: { branchId: b.first }, data: { paidUntil: new Date(now.getTime() + 20 * DAY) } });
+      await buyStore(b, 1);
+      const seats = await seatsOf(b);
+      expect(seats).toHaveLength(1);
+      expect(seats[0]).toMatchObject({ appleTransactionId: t.transactionId, status: 'granted', sandbox: false });
+      expect(seats[0].startsAt!.getTime()).toBe(now.getTime());
+      expect(seats[0].endsAt!.getTime()).toBe(addMonths(now, 1).getTime());
+      expect((await root.appleTransaction.findUniqueOrThrow({ where: { transactionId: t.transactionId } })).status).toBe('granted');
+      // Another renewal, and Apple's redelivery, grant nothing more.
+      await buyStore(b, 1);
+      await expect(apple.recordTransaction(t)).resolves.toMatchObject({ status: 'granted', fresh: false });
+      expect(await seatsOf(b)).toHaveLength(1);
+      expect((await apple.seatOffers(b.id, binToUuid(b.first))).held).toEqual([]);
+    });
+
+    it('a website payment (Bankily/Sedad approval) renewing the store grants it the same way', async () => {
+      const { b, t } = await heldSeat(1, new Date(now.getTime() + 10 * DAY));
+      await root.$transaction((tx) => branches.applyPaidTx(tx, { companyId: b.id, branchId: b.first, months: 1, amount: 600, paymentId: null, proofId: newUuidV7Bin(), actor: 'spec', now }));
+      expect((await seatsOf(b)).map((x) => x.appleTransactionId)).toEqual([t.transactionId]);
+    });
+
+    it('a renewal too short for the seat’s whole term leaves it held', async () => {
+      const { b } = await heldSeat(12, new Date(now.getTime() + 10 * DAY));
+      await buyStore(b, 1);
+      expect(await seatsOf(b)).toHaveLength(0);
+      expect((await apple.seatOffers(b.id, binToUuid(b.first))).held).toHaveLength(1);
+    });
+
+    it('refunded while held: a later renewal never activates it; a reversed refund puts it back on hold and grants it if it fits', async () => {
+      const { b, t } = await heldSeat(1, new Date(now.getTime() + 10 * DAY));
+      await expect(apple.recordRefund(t.transactionId, now)).resolves.toBe('refunded');
+      await buyStore(b, 3);
+      expect(await seatsOf(b)).toHaveLength(0);
+      expect((await apple.seatOffers(b.id, binToUuid(b.first))).held).toEqual([]);
+      await expect(apple.recordTransaction(t)).resolves.toMatchObject({ status: 'refunded', fresh: false });
+      expect(await seatsOf(b)).toHaveLength(0);
+
+      // Apple reverses the refund: never 'granted' without a seat — held again, and the store now covers it.
+      await expect(apple.recordRefundReversed(t.transactionId)).resolves.toBe('reinstated');
+      expect((await seatsOf(b)).map((x) => x.appleTransactionId)).toEqual([t.transactionId]);
+      expect((await root.appleTransaction.findUniqueOrThrow({ where: { transactionId: t.transactionId } })).status).toBe('granted');
+    });
+
+    it('Sandbox on the production server: the same rule inside Sandbox access, capped the same way, never paid time', async () => {
+      process.env.APPLE_ENVIRONMENT = 'Production';
+      process.env.APPLE_ACCEPT_SANDBOX = '1';
+      const b = await business();
+      await buyStore(b, 1); // Sandbox access: now + 14 days.
+      const ent = await root.branchEntitlement.findUniqueOrThrow({ where: { branchId: b.first } });
+      expect(ent.paidUntil).toBeNull();
+      expect(ent.sandboxUntil!.getTime()).toBe(now.getTime() + 14 * DAY);
+
+      const view = await apple.seatOffers(b.id, binToUuid(b.first));
+      expect(view.offers[0]).toMatchObject({ months: 1, eligible: true, coverage: 'sandbox', endsAt: new Date(now.getTime() + 14 * DAY).toISOString() });
+      const { appAccountToken } = await apple.createIntent(b.id, b.owner, seatProductId(1), { kind: 'seat', branchId: binToUuid(b.first) });
+      const t = purchase(appAccountToken, seatProductId(1));
+      await expect(apple.recordTransaction(t)).resolves.toMatchObject({ status: 'granted', fresh: true });
+      const [seat] = await seatsOf(b);
+      expect(seat).toMatchObject({ sandbox: true, status: 'granted', monthlyAmount: 0 });
+      expect(seat.endsAt!.getTime()).toBe(now.getTime() + 14 * DAY);
+      expect((await root.branchEntitlement.findUniqueOrThrow({ where: { branchId: b.first } })).paidUntil).toBeNull();
+    });
+
+    it('Sandbox on the production server: a held Sandbox seat starts when Sandbox access is extended', async () => {
+      process.env.APPLE_ENVIRONMENT = 'Production';
+      process.env.APPLE_ACCEPT_SANDBOX = '1';
+      const b = await business();
+      await buyStore(b, 1);
+      const { appAccountToken } = await apple.createIntent(b.id, b.owner, seatProductId(1), { kind: 'seat', branchId: binToUuid(b.first) });
+      await root.branchEntitlement.update({ where: { branchId: b.first }, data: { sandboxUntil: new Date(now.getTime() + 3 * DAY) } });
+      const t = purchase(appAccountToken, seatProductId(1));
+      await expect(apple.recordTransaction(t)).resolves.toMatchObject({ status: 'rejected', rejectReason: 'seat_coverage_changed' });
+      await buyStore(b, 1); // another Sandbox store purchase: Sandbox access back to now + 14 days
+      const [seat] = await seatsOf(b);
+      expect(seat).toMatchObject({ appleTransactionId: t.transactionId, sandbox: true });
+      expect(seat.endsAt!.getTime()).toBe(now.getTime() + 14 * DAY);
+    });
+  });
 });

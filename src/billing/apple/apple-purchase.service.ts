@@ -7,30 +7,29 @@ import { BranchEntitlementService } from '../../entitlement/branch-entitlement.s
 import { CLOCK, type Clock } from '../../entitlement/clock';
 import { activatePendingBranchesTx } from '../../platform/branch-activation';
 import { parseAppleProduct } from '../apple-products';
-import { seatTerm, seatTerms, type SeatTerm } from '../apple-seat-terms';
+import { seatTerm, type SeatTerm } from '../apple-seat-terms';
+import { addMonths } from '../../entitlement/branch-rules';
+import { OFFER_MONTHS } from '../period-offers';
+import { grantMode, sandboxCoverageApplies, SANDBOX_MAX_DAYS_DEFAULT } from './grant-mode';
+import { coverageOf, heldSeatsOf, HELD_SEAT_REASON, reconsiderHeldSeatsTx, writeSeatTx } from './held-seats';
 import { APPLE_VERIFIER, type AppleVerifier, type VerifiedTransaction } from './apple-verifier';
 import { APPLE_HISTORY, type AppleHistory } from './apple-history';
 
 /** How long the app may START a purchase with an intent's token. It never limits delivery: a charge Apple makes later (Ask to Buy, pending payment, app killed) is still granted. */
 export const INTENT_TTL_MS = 24 * 60 * 60_000;
 
-/** Longest Sandbox access a store can hold on production, from now (App Review needs days, not months). */
-export const SANDBOX_MAX_DAYS_DEFAULT = 14;
-
-/**
- * How a transaction grants (docs/123 §4.5). On a development or staging server (`APPLE_ENVIRONMENT=Sandbox`) a Sandbox
- * purchase is the real thing under test: it grants paid time like production would. On the production server a Sandbox
- * purchase (App Review, TestFlight) costs nothing, so it grants **Sandbox access** only: `sandbox_until`, capped at
- * `APPLE_SANDBOX_MAX_DAYS` from now, never paid time. Production refuses Sandbox altogether unless APPLE_ACCEPT_SANDBOX=1.
- */
-export function grantMode(environment: string, now: Date, env: NodeJS.ProcessEnv = process.env): { kind: 'paid' } | { kind: 'sandbox'; maxUntil: Date } | { kind: 'refused' } {
-  if (env.APPLE_ENVIRONMENT !== 'Production' || environment !== 'Sandbox') return { kind: 'paid' };
-  if (env.APPLE_ACCEPT_SANDBOX !== '1') return { kind: 'refused' };
-  const days = Number(env.APPLE_SANDBOX_MAX_DAYS) > 0 ? Number(env.APPLE_SANDBOX_MAX_DAYS) : SANDBOX_MAX_DAYS_DEFAULT;
-  return { kind: 'sandbox', maxUntil: new Date(now.getTime() + days * 86_400_000) };
-}
+export { grantMode, SANDBOX_MAX_DAYS_DEFAULT } from './grant-mode';
 
 /** 0141: Apple seats go on sale only when this is set (after the late-delivery recovery is approved, docs/128 §2). */
+/** A held seat purchase: after this long, Plans reminds the Owner they can ask Apple for a refund (it is offered from the first moment). */
+export const HELD_REMINDER_MS = 30 * 86_400_000;
+
+/** The cap a Sandbox purchase on the production server gets from now (APPLE_SANDBOX_MAX_DAYS). */
+function grantModeCap(now: Date): Date {
+  const days = Number(process.env.APPLE_SANDBOX_MAX_DAYS) > 0 ? Number(process.env.APPLE_SANDBOX_MAX_DAYS) : SANDBOX_MAX_DAYS_DEFAULT;
+  return new Date(now.getTime() + days * 86_400_000);
+}
+
 export function seatsEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
   return env.APPLE_SEATS_ENABLED === '1';
 }
@@ -58,8 +57,9 @@ export interface TransactionOutcome {
  *
  * Seats (target `seat`, D3/D4): one seat per purchase, dated from its grant for the product's months, offered and
  * granted only when the store's paid coverage contains the whole term (`apple-seat-terms.ts`). Selling them waits for
- * `APPLE_SEATS_ENABLED=1` and for the approved recovery of a late delivery that no longer fits (docs/128 §2): until
- * then such a delivery is held as `rejected` (`seat_coverage_changed`) and looked at again on every later delivery.
+ * `APPLE_SEATS_ENABLED=1`. A late delivery that no longer fits is **held** (R1, `held-seats.ts`): shown to the Owner at
+ * once with what renewal would start it and how to ask Apple for a refund, and granted for its full term, once, as soon
+ * as the store's coverage changes enough — or refunded, which is final.
  */
 @Injectable()
 export class ApplePurchaseService {
@@ -83,7 +83,7 @@ export class ApplePurchaseService {
       targetId = uuidToBin(target.branchId);
       const b = await this.prisma.branch.findFirst({ where: { id: targetId, companyId, type: 'store', deletedAt: null }, select: { id: true } });
       if (!b) throw new NotFoundException('store_not_found');
-      term = seatTerm(product.months, this.clock.now(), await this.paidUntil(this.prisma, targetId));
+      term = (await this.seatTermsFor(targetId, this.clock.now())).find((t) => t.months === product.months)!;
       if (!term.eligible) throw new BadRequestException('store_renewal_required');
     } else if (target.kind === 'store' && product.kind === 'store') {
       targetId = uuidToBin(target.branchId);
@@ -115,25 +115,60 @@ export class ApplePurchaseService {
     };
   }
 
-  /** The seat durations for one store, each with its exact dates and whether the store's paid coverage contains it. */
+  /**
+   * The seat durations for one store, each with its exact dates and whether the store's coverage contains it, and every
+   * held seat purchase (R1) with why it has not started, what renewal would start it, and the refund guidance.
+   */
   async seatOffers(companyId: Buffer, branchId: string) {
     const id = uuidToBin(branchId);
     const b = await this.prisma.branch.findFirst({ where: { id, companyId, type: 'store', deletedAt: null }, select: { id: true } });
     if (!b) throw new NotFoundException('store_not_found');
-    const paidUntil = await this.paidUntil(this.prisma, id);
+    const now = this.clock.now();
+    const paidUntil = await coverageOf(this.prisma, id, 'paid');
+    const terms = await this.seatTermsFor(id, now);
+    const held = await heldSeatsOf(this.prisma, companyId, id);
     return {
       available: seatsEnabled(),
       paidUntil: paidUntil?.toISOString() ?? null,
-      offers: seatTerms(this.clock.now(), paidUntil).map((t) => ({
+      offers: terms.map((t) => ({
         months: t.months, startsAt: t.startsAt.toISOString(), endsAt: t.endsAt.toISOString(), eligible: t.eligible, reason: t.reason,
+        ...(t.coverage ? { coverage: t.coverage } : {}),
       })),
+      held: held.map((h) => {
+        // What would start it: coverage reaching the end of a full term counted from now.
+        const startsIfNow = now;
+        const endsIfNow = addMonths(now, h.months);
+        return {
+          transactionId: h.transactionId,
+          productId: `mr.tsxmr.dukanerp.seat.${h.months}m`,
+          months: h.months,
+          purchasedAt: h.purchaseDate.toISOString(),
+          heldSince: h.heldSince.toISOString(),
+          reason: 'store_coverage_too_short' as const,
+          // The store must be paid at least until this instant for the seat to start now; it then runs these dates.
+          requiredPaidUntil: endsIfNow.toISOString(),
+          wouldRun: { startsAt: startsIfNow.toISOString(), endsAt: endsIfNow.toISOString() },
+          refundAvailable: true,
+          refundReminder: now.getTime() - h.heldSince.getTime() >= HELD_REMINDER_MS,
+        };
+      }),
     };
   }
 
-  /** The store's paid coverage: `paid_until` alone (a trial, a grant or Sandbox access is not paid coverage). */
-  private async paidUntil(db: Pick<Prisma.TransactionClient, 'branchEntitlement'>, branchId: Buffer): Promise<Date | null> {
-    const e = await db.branchEntitlement.findUnique({ where: { branchId }, select: { paidUntil: true } });
-    return e?.paidUntil ?? null;
+  /**
+   * Each seat duration against the coverage a purchase from this server could use: paid time, and — on the production
+   * server accepting App Review's Sandbox purchases — Sandbox access with the same cap a Sandbox store gets.
+   */
+  private async seatTermsFor(branchId: Buffer, now: Date): Promise<Array<SeatTerm & { coverage: 'paid' | 'sandbox' | null }>> {
+    const paid = await coverageOf(this.prisma, branchId, 'paid');
+    const sandbox = sandboxCoverageApplies() ? await coverageOf(this.prisma, branchId, 'sandbox') : null;
+    const cap = sandboxCoverageApplies() ? grantModeCap(now) : null;
+    return OFFER_MONTHS.map((m) => {
+      const p = seatTerm(m, now, paid);
+      if (p.eligible || !sandbox) return { ...p, coverage: p.eligible ? ('paid' as const) : null };
+      const sb = seatTerm(m, now, sandbox, cap);
+      return sb.eligible ? { ...sb, coverage: 'sandbox' as const } : { ...p, coverage: null };
+    });
   }
 
   /**
@@ -276,27 +311,21 @@ export class ApplePurchaseService {
         return reject('request_not_payable', intent.id, intent.companyId);
       }
     } else {
-      // A seat (D3): one per purchase, dated from now, and only inside the store's paid coverage as it stands now.
-      if (mode.kind === 'sandbox') return reject('seat_sandbox_not_supported', intent.id, intent.companyId);
+      // A seat (D3): one per purchase, dated from now, inside the store's coverage as it stands now — paid time, or
+      // Sandbox access (capped the same way) for a Sandbox purchase on the production server.
       const store = await tx.branch.findFirst({ where: { id: intent.targetId, companyId: intent.companyId, type: 'store', deletedAt: null }, select: { id: true } });
       if (!store) return reject('store_not_found', intent.id, intent.companyId);
       const sub = await tx.subscription.findFirst({ where: { companyId: intent.companyId }, select: { id: true } });
       if (!sub) return reject('no_subscription', intent.id, intent.companyId);
       await tx.$queryRaw(Prisma.sql`SELECT id FROM branch_entitlements WHERE branch_id = ${store.id} FOR UPDATE`);
-      const months = parseAppleProduct(intent.productId);
-      if (!months || months.kind !== 'seat') return reject('product_mismatch', intent.id, intent.companyId);
-      const term = seatTerm(months.months, now, await this.paidUntil(tx, store.id));
-      // The store's coverage changed between the sheet and the charge (a refund, a late Ask to Buy approval). Held for
-      // the approved recovery (docs/128 §2), never silently dropped: a later delivery after a renewal grants it.
-      if (!term.eligible) return reject('seat_coverage_changed', intent.id, intent.companyId);
-      await tx.seatAllocation.create({
-        data: {
-          id: newUuidV7Bin(), companyId: intent.companyId, subscriptionId: sub.id, branchId: store.id, kind: 'seat', status: 'granted',
-          monthlyAmount: 0, requestedBy: actor, requestedAt: now, confirmedBy: actor, confirmedAt: now,
-          startsAt: term.startsAt, endsAt: term.endsAt, appleTransactionId: t.transactionId,
-          reason: `Apple seat, ${term.months} month(s)`,
-        },
-      });
+      const seat = parseAppleProduct(intent.productId);
+      if (!seat || seat.kind !== 'seat') return reject('product_mismatch', intent.id, intent.companyId);
+      const kind = mode.kind === 'sandbox' ? 'sandbox' : 'paid';
+      const term = seatTerm(seat.months, now, await coverageOf(tx, store.id, kind), mode.kind === 'sandbox' ? mode.maxUntil : null);
+      // R1: the store's coverage changed between the sheet and the charge. Held — shown to the Owner, and granted for
+      // its full term the moment the coverage allows it (held-seats.ts), or refunded.
+      if (!term.eligible) return reject(HELD_SEAT_REASON, intent.id, intent.companyId);
+      await writeSeatTx(tx, { companyId: intent.companyId, subscriptionId: sub.id, branchId: store.id, transactionId: t.transactionId, term, sandbox: kind === 'sandbox', actor, now });
     }
 
     await tx.applePurchaseIntent.update({ where: { id: intent.id }, data: { usedAt: intent.usedAt ?? now } });
@@ -327,6 +356,14 @@ export class ApplePurchaseService {
       const row = await tx.appleTransaction.findUnique({ where: { transactionId } });
       if (!row) return 'unknown';
       if (row.status !== 'refunded') return 'not_refunded';
+      // Refunded while held (never granted): it goes back to held, never to granted without a seat — and is looked at
+      // again at once against the store's coverage as it stands.
+      if (!row.grantedAt && row.rejectReason === HELD_SEAT_REASON) {
+        await tx.appleTransaction.update({ where: { id: row.id }, data: { status: 'rejected', refundedAt: null } });
+        const intent = row.intentId ? await tx.applePurchaseIntent.findUnique({ where: { id: row.intentId }, select: { companyId: true, targetId: true } }) : null;
+        if (intent) await reconsiderHeldSeatsTx(tx, { companyId: intent.companyId, branchId: intent.targetId, now: this.clock.now() });
+        return 'reinstated';
+      }
       await tx.appleTransaction.update({ where: { id: row.id }, data: { status: 'granted', refundedAt: null } });
       await tx.branchPeriod.updateMany({ where: { appleTransactionId: transactionId }, data: { refundedAt: null } });
       return 'reinstated';

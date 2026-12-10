@@ -38,4 +38,11 @@ describe('Apple seat terms (D3): offered only inside the store’s paid coverage
     expect(seatTerm(12, d('2027-01-10'), d('2028-01-10')).eligible).toBe(true);
     expect(seatTerm(12, d('2027-01-10'), d('2028-01-09')).eligible).toBe(false);
   });
+
+  it('a cap (Sandbox on the production server) shortens the term to the cap; the same containment rule applies', () => {
+    const cap = new Date(d('2027-01-10').getTime() + 14 * 86_400_000);
+    const t = seatTerm(1, d('2027-01-10'), cap, cap);
+    expect([iso(t.endsAt), t.eligible]).toEqual(['2027-01-24', true]);
+    expect(seatTerm(1, d('2027-01-10'), d('2027-01-20'), cap).eligible).toBe(false);
+  });
 });

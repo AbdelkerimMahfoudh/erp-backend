@@ -108,6 +108,9 @@ const MODELS = [
   'branchEntitlement',
   'branchPeriod',
   'branchGraceEpisode',
+  // 0141/0142: every change of a store's coverage looks for seat purchases held for it (R1).
+  'applePurchaseIntent',
+  'appleTransaction',
 ] as const;
 type Model = (typeof MODELS)[number];
 type Tables = Record<Model, Row[]>;

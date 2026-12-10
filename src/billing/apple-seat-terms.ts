@@ -20,13 +20,18 @@ export interface SeatTerm {
   reason: 'store_renewal_required' | null;
 }
 
-export function seatTerm(months: OfferMonths, startsAt: Date, paidUntil: Date | null): SeatTerm {
-  const endsAt = addMonths(startsAt, months);
+/**
+ * `cap`: a Sandbox seat on the production server (App Review) is capped like the store's own Sandbox access
+ * (`APPLE_SANDBOX_MAX_DAYS`), so the same rule — the whole term inside the coverage — holds inside Sandbox access.
+ */
+export function seatTerm(months: OfferMonths, startsAt: Date, paidUntil: Date | null, cap: Date | null = null): SeatTerm {
+  const full = addMonths(startsAt, months);
+  const endsAt = cap && cap < full ? cap : full;
   const eligible = !!paidUntil && endsAt.getTime() <= paidUntil.getTime();
   return { months, startsAt, endsAt, eligible, reason: eligible ? null : 'store_renewal_required' };
 }
 
 /** Every seat duration, each with its exact dates and whether it fits. */
-export function seatTerms(now: Date, paidUntil: Date | null): SeatTerm[] {
-  return OFFER_MONTHS.map((m) => seatTerm(m, now, paidUntil));
+export function seatTerms(now: Date, paidUntil: Date | null, cap: Date | null = null): SeatTerm[] {
+  return OFFER_MONTHS.map((m) => seatTerm(m, now, paidUntil, cap));
 }
