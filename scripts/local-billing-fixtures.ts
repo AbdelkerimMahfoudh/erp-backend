@@ -26,6 +26,9 @@ import { PrismaService } from '../src/prisma/prisma.service';
 import { RegistrationService } from '../src/platform/registration.service';
 import { RegistrationContinuationService } from '../src/platform/registration-continuation.service';
 import { recoverOtp } from '../src/platform/otp-hash';
+import { startAutomaticTrialTx } from '../src/platform/trial/automatic-trial';
+import { PlatformAuditService } from '../src/platform/platform-audit.service';
+import { AppConfigService } from '../src/common/config/app-config.service';
 import { BranchEntitlementService } from '../src/entitlement/branch-entitlement.service';
 import { EntitlementService } from '../src/entitlement/entitlement.service';
 import { ApplePurchaseService } from '../src/billing/apple/apple-purchase.service';
@@ -46,8 +49,8 @@ const SCENARIOS: Scenario[] = [
   { key: 't1-paid', name: '[TEST - simulated Apple] 1 Paid 3 months', expect: 'Paid for 3 months in one piece; seats offered.' },
   { key: 't2-split', name: '[TEST - simulated Apple] 2 Split coverage', expect: 'Paid month 1 / Not paid month 2 (refunded) / Paid month 3.' },
   { key: 't3-reversed', name: '[TEST - simulated Apple] 3 Refund reversed', expect: 'Month 2 refunded then reversed: one continuous range again; purchase list shows restored dates.' },
-  { key: 't4-in-gap', name: '[TEST - simulated Apple] 4 Inside a gap', expect: 'Today falls in a refunded month: store read-only now, paid again later.' },
-  { key: 't5-renew-soon', name: '[TEST - simulated Apple] 5 Renews soon', expect: 'One month bought 25 days ago: renewal reminder, ends in about 5 days.' },
+  { key: 't4-gap-today', name: '[TEST - simulated Apple] 4 Inside a gap', expect: 'Trial long over; today falls in a refunded month: store read-only now, paid again in about 4 weeks.' },
+  { key: 't5-ends-soon', name: '[TEST - simulated Apple] 5 Renews soon', expect: 'Trial ended 25 days ago, then one paid month: renewal reminder, ends in about 5 days.' },
   { key: 't6-held-seat', name: '[TEST - simulated Apple] 6 Held seat', expect: 'A 3-month seat bought, then store month 3 refunded: the seat is held, not started.' },
   { key: 't7-seat', name: '[TEST - simulated Apple] 7 Active seat', expect: 'Store paid 3 months with one 1-month seat running.' },
 ];
@@ -75,6 +78,10 @@ async function main(): Promise<void> {
   const registration = app.get(RegistrationService);
   const continuation = app.get(RegistrationContinuationService);
   const business = app.get(EntitlementService);
+  const config = app.get(AppConfigService);
+  const audit = app.get(PlatformAuditService);
+  /** Scenarios whose 7-day trial started this many days ago (see verifyWithTrialAt). */
+  const TRIAL_DAYS_AGO: Record<string, number> = { 't4-gap-today': 40, 't5-ends-soon': 32 };
 
   let seq = 0;
   /** The purchase services on a clock of our choosing, so a scenario can start in the past. */
@@ -103,6 +110,26 @@ async function main(): Promise<void> {
     return t.transactionId;
   }
 
+  /**
+   * t4 and t5 need a business whose free trial ended weeks ago. The trial normally starts at the moment the Owner's
+   * contact is verified, so for these two the automatic start is held back during verification and the SAME function
+   * (startAutomaticTrialTx) is then called with the past date. Only this script's in-process config is touched.
+   */
+  async function verifyWithTrialAt(issuedToken: string, code: string, companyId: Buffer, ownerId: Buffer, trialAt: Date) {
+    // An own property shadows the class getter; deleting it restores the getter.
+    Object.defineProperty(config, 'automaticTrial', { get: () => false, configurable: true });
+    try {
+      const done = await continuation.complete(issuedToken, code);
+      if (!done.ok) throw new Error(`verification failed: ${done.reason}`);
+    } finally {
+      delete (config as unknown as Record<string, unknown>).automaticTrial;
+    }
+    const started = await prisma.$transaction((tx) =>
+      startAutomaticTrialTx(tx, { companyId, ownerUserId: ownerId, now: () => trialAt, source: 'registration', audit }),
+    );
+    if (!started.started) throw new Error(`backdated trial not started: ${started.reason}`);
+  }
+
   async function make(s: Scenario, password: string): Promise<Biz> {
     const email = `${s.key}@fixtures.dukan.test`;
     const made = await registration.register({
@@ -122,8 +149,13 @@ async function main(): Promise<void> {
     const row = await prisma.contactVerification.findFirstOrThrow({ where: { destination: email, consumedAt: null }, orderBy: { createdAt: 'desc' } });
     const code = recoverOtp(email, row.codeHash, row.hashVersion, process.env.OTP_PEPPER?.trim() || null);
     if (!code) throw new Error('could not recover the verification code');
-    const done = await continuation.complete(issued.token, code);
-    if (!done.ok) throw new Error(`verification failed: ${done.reason}`);
+    const trialAt = TRIAL_DAYS_AGO[s.key];
+    if (trialAt === undefined) {
+      const done = await continuation.complete(issued.token, code);
+      if (!done.ok) throw new Error(`verification failed: ${done.reason}`);
+    } else {
+      await verifyWithTrialAt(issued.token, code, id, ownerId, new Date(Date.now() - trialAt * DAY));
+    }
     await prisma.authSession.updateMany({ where: { userId: ownerId, revokedAt: null }, data: { revokedAt: new Date() } });
 
     const store = (await prisma.branch.findFirstOrThrow({ where: { companyId: id, type: 'store' } })).id;
@@ -145,15 +177,17 @@ async function main(): Promise<void> {
         if (s.key === 't3-reversed') await apple.recordRefundReversed(ids[1], new Date(now.getTime() + 1000));
         return;
       }
-      case 't4-in-gap': {
+      case 't4-gap-today': {
+        // Trial from day −40 to −33; months bought on day −40 follow it: −33..−3, −3..+28 (refunded), +28..+59.
         const t0 = new Date(now.getTime() - 40 * DAY);
         const ids = [];
         for (let i = 0; i < 3; i++) ids.push(await buyStoreMonth(b, t0));
         await servicesAt(t0).apple.recordRefund(ids[1], t0, t0);
         return;
       }
-      case 't5-renew-soon':
-        await buyStoreMonth(b, new Date(now.getTime() - 25 * DAY));
+      case 't5-ends-soon':
+        // Trial from day −32 to −25; one month bought on day −32 runs −25..about +5.
+        await buyStoreMonth(b, new Date(now.getTime() - 32 * DAY));
         return;
       case 't6-held-seat': {
         const ids = [];
