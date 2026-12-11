@@ -22,8 +22,8 @@ services:
 
   api:
     mem_limit: 512m
-    # NOT joined to production's edge network here: Compose would add the service name pi as an alias there too,
-    # and production's Caddy proxies to pi:3010 -- production traffic would round-robin into staging. deploy.sh
+    # NOT joined to production's edge network here: Compose would add the service name `api` as an alias there too,
+    # and production's Caddy proxies to `api`:3010 -- production traffic would round-robin into staging. deploy.sh
     # connects it by hand with the single alias erp-staging-api (staging_connect_production_edge in lib.sh).
 
   edge:
