@@ -73,7 +73,7 @@ async function readPassword(): Promise<string> {
  * Makes the labelled businesses on the database `guard` approves. Run directly, this file uses the local guard only;
  * scripts/staging-billing-fixtures.ts is the one other caller, with its own staging guard (docs/132).
  */
-export async function runBillingFixtures(guard: () => string, title: string): Promise<void> {
+export async function runBillingFixtures(guard: () => string, title: string, idPrefix = 'local'): Promise<void> {
   const database = guard();
   console.log(`\n  ${title} — ${database}${APPLY ? '' : '   (dry run)'}\n`);
 
@@ -137,7 +137,7 @@ export async function runBillingFixtures(guard: () => string, title: string): Pr
   async function make(s: Scenario, password: string): Promise<Biz> {
     const email = `${s.key}@fixtures.dukan.test`;
     const made = await registration.register({
-      idempotencyKey: `local-fixture-${email}`, ownerName: `Test Owner ${s.key}`, businessName: s.name,
+      idempotencyKey: `${idPrefix}-fixture-${email}`, ownerName: `Test Owner ${s.key}`, businessName: s.name,
       // As the app's own signup does (registration-flow.service): eligible for the free trial, which starts
       // automatically when the Owner's contact is verified below (0131). Without it the business stays pending
       // and the app shows "access closed" whatever its stores have paid.

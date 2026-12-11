@@ -37,7 +37,7 @@ export function assertStagingFixtures(env: NodeJS.ProcessEnv = process.env): str
 }
 
 if (require.main === module) {
-  runBillingFixtures(assertStagingFixtures, 'STAGING billing fixtures (simulated Apple)').catch((e) => {
+  runBillingFixtures(assertStagingFixtures, 'STAGING billing fixtures (simulated Apple)', 'staging').catch((e) => {
     console.error(e instanceof Error ? e.message : e);
     process.exitCode = 1;
   });
