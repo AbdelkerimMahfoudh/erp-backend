@@ -1,0 +1,15 @@
+# Staging's API through PRODUCTION's edge (docs/132). Copied once into /srv/erp-production/web/enabled/ on the shared
+# host; production's Caddyfile imports that folder. Removing this file (and restarting production's edge) takes staging
+# off the internet without touching anything else.
+staging-api.tsxmr.com {
+	request_body {
+		max_size 16MB
+	}
+	header {
+		X-Robots-Tag "noindex, nofollow, noarchive"
+		-Server
+	}
+	reverse_proxy erp-staging-api:3010 {
+		header_up X-Forwarded-For {remote_host}
+	}
+}

@@ -25,7 +25,10 @@ if [ -z "${API_IMAGE:-}" ] && [ -f "$CURRENT_IMAGES" ]; then
 fi
 record_images() { printf 'API_IMAGE=%s\nTOOLS_IMAGE=%s\n' "$API_IMAGE" "$TOOLS_IMAGE" > "$CURRENT_IMAGES"; }
 
-compose() { docker compose --env-file "$STACK_ENV" -f "$DEPLOY_DIR/docker-compose.staging.yml" "$@"; }
+# STAGING_SHARED_EDGE=1 (docs/132): staging on the production host, behind production's edge.
+COMPOSE_FILES=(-f "$DEPLOY_DIR/docker-compose.staging.yml")
+if [ "${STAGING_SHARED_EDGE:-0}" = 1 ]; then COMPOSE_FILES+=(-f "$DEPLOY_DIR/docker-compose.staging-shared.yml"); fi
+compose() { docker compose --env-file "$STACK_ENV" "${COMPOSE_FILES[@]}" "$@"; }
 
 # Wait until a service's container reports healthy (Docker HEALTHCHECK), or fail after N seconds.
 wait_healthy() {

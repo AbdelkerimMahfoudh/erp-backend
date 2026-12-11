@@ -44,7 +44,7 @@ wait_healthy db 240
 echo "== start $API_IMAGE"
 compose up -d --no-deps api
 wait_healthy api 240
-compose up -d --no-deps edge
+[ "${STAGING_SHARED_EDGE:-0}" = 1 ] || compose up -d --no-deps edge  # shared host: production's edge serves staging
 record_images
 
 printf '%s commit=%s image=%s previous=%s\n' "$(date -u +%FT%TZ)" "$COMMIT" "$API_IMAGE" "${PREVIOUS:-none}" >> "$STAGING_BACKUP_DIR/deployments.log"
