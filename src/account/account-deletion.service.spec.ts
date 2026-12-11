@@ -11,6 +11,8 @@ import { HangingWhatsAppChannel, makeTrialWorld } from '../platform/__testing__/
 import { WhatsAppRecords } from '../messaging/whatsapp-records';
 import { WHATSAPP_CONSENT_VERSION } from '../messaging/whatsapp-consent';
 import { fakeMessagingPrisma } from '../messaging/__testing__/fake-messaging-prisma';
+import type { EmailChannel, EmailMessage } from '../messaging/email-channel';
+import type { DeliveryResult } from '../messaging/whatsapp-channel';
 
 /**
  * Account deletion, end to end against an in-memory database (docs/64).
@@ -30,6 +32,7 @@ const C2 = id('c002');
 const OWNER = id('a001');
 const EMPLOYEE = id('a002');
 const NO_PHONE = id('a003');
+const EMAIL_ONLY = id('a005');
 const OTHER_OWNER = id('a004');
 const STRANGER = id('b001'); // another company's owner
 const ROLE_OWNER = id('e001');
@@ -61,7 +64,7 @@ function user(over: Record<string, unknown>) {
   };
 }
 
-function harness(opts: { pepper?: string | null; withOtherOwner?: boolean; whatsappOff?: boolean; storage?: { delete: (key: string) => Promise<void> } } = {}) {
+function harness(opts: { pepper?: string | null; withOtherOwner?: boolean; whatsappOff?: boolean; emailOff?: boolean; storage?: { delete: (key: string) => Promise<void> } } = {}) {
   const prisma = new FakePrisma();
   const channel = new TestWhatsAppChannel();
   /** `WHATSAPP_CHANNEL=disabled` with a pepper set: production while WhatsApp sending is postponed. */
@@ -81,8 +84,9 @@ function harness(opts: { pepper?: string | null; withOtherOwner?: boolean; whats
     verifyDummy: async () => false,
   };
   const otpAudit = { record: jest.fn(async (p: Record<string, unknown>) => void audits.push(p)) };
-  const otp = new OtpService(prisma as never, config as never, otpAudit as never, sender);
-  const service = new AccountDeletionService(prisma as never, hashing as never, otp, sender, opts.storage as never);
+  const email = new TestEmailChannel(!opts.emailOff);
+  const otp = new OtpService(prisma as never, config as never, otpAudit as never, sender, email);
+  const service = new AccountDeletionService(prisma as never, hashing as never, otp, sender, opts.storage as never, email);
   /** The free trial's setup instructions (0095): told after a number is verified, and nothing else. */
   const trialSetup = { onContactsVerified: jest.fn(async () => undefined) };
   // The consent records on the same database, so the number's verification and its consent commit together.
@@ -100,6 +104,8 @@ function harness(opts: { pepper?: string | null; withOtherOwner?: boolean; whats
     { id: OWNER, ...user({ name: 'Aminata Owner', login: 'aminata', passwordHash: 'hash:owner-pw' }) },
     { id: EMPLOYEE, ...user({ name: 'Moussa Employee', login: 'moussa', phone: '+22231234568', passwordHash: 'hash:employee-pw' }) },
     { id: NO_PHONE, ...user({ name: 'Fatou NoPhone', login: 'fatou', phone: '+22231234569', phoneVerifiedAt: null, passwordHash: 'hash:fatou-pw' }) },
+    // An Owner's employee who signed up by email (0141): no number, a verified address (0144).
+    { id: EMAIL_ONLY, ...user({ name: 'Mariem Email', login: 'mariem', phone: null, phoneVerifiedAt: null, email: 'mariem@example.test', emailVerifiedAt: new Date('2026-09-01T00:00:00Z'), passwordHash: 'hash:mariem-pw' }) },
     { id: STRANGER, ...user({ companyId: C2, name: 'Other Owner', login: 'other', phone: '+22231234570', passwordHash: 'hash:other-pw' }) },
   );
   if (opts.withOtherOwner) {
@@ -111,6 +117,7 @@ function harness(opts: { pepper?: string | null; withOtherOwner?: boolean; whats
     { id: id('7001'), companyId: C1, userId: OWNER, branchId: BRANCH, roleId: ROLE_OWNER },
     { id: id('7002'), companyId: C1, userId: EMPLOYEE, branchId: BRANCH, roleId: ROLE_EMPLOYEE },
     { id: id('7003'), companyId: C1, userId: NO_PHONE, branchId: BRANCH, roleId: ROLE_EMPLOYEE },
+    { id: id('7005'), companyId: C1, userId: EMAIL_ONLY, branchId: BRANCH, roleId: ROLE_EMPLOYEE },
     { id: id('7004'), companyId: C2, userId: STRANGER, branchId: BRANCH_C2, roleId: ROLE_OWNER_C2 },
   );
   prisma.seed(
@@ -142,7 +149,20 @@ function harness(opts: { pepper?: string | null; withOtherOwner?: boolean; whats
   const lastCode = () => channel.messages.filter((m) => m.template === ACCOUNT_DELETION_TEMPLATE.key).slice(-1)[0]?.variables.code;
   const row = (model: string, key: Buffer) => prisma.rows(model).find((r) => (r.id as Buffer).equals(key))!;
 
-  return { prisma, channel, service, account, otp, audits, principal, lastCode, row, trialSetup };
+  const lastEmailCode = () => email.messages.filter((m) => m.template === 'account.deletion').slice(-1)[0]?.variables.code;
+
+  return { prisma, channel, email, service, account, otp, audits, principal, lastCode, lastEmailCode, row, trialSetup };
+}
+
+/** The email boundary as a test holds it: every message kept, nothing sent; off when the deployment has no provider. */
+class TestEmailChannel implements EmailChannel {
+  readonly name = 'test-email';
+  readonly messages: EmailMessage[] = [];
+  constructor(readonly isEnabled: boolean) {}
+  async send(message: EmailMessage): Promise<DeliveryResult> {
+    this.messages.push(message);
+    return { status: 'accepted', providerMessageId: `email-${this.messages.length}`, provider: this.name };
+  }
 }
 
 const codeOf = (e: unknown) => (e as HttpException).getResponse() as { code: string; [k: string]: unknown };
@@ -697,7 +717,8 @@ describe('closing the business', () => {
     expect(view.status).toBe('completed');
     expect(view.retained).toMatchObject({
       kind: 'company_closure',
-      loginsDeleted: 3,
+      // Owner, employee, the login without a number, and the one created by email (0144).
+      loginsDeleted: 4,
       sessionsRevoked: 3,
       devicesRevoked: 2,
       customersDeidentified: 1,
@@ -959,5 +980,115 @@ describe('withdrawing', () => {
     const fresh = await h.service.start(h.principal(EMPLOYEE), { password: 'employee-pw' });
     expect(fresh.id).not.toBe(cancelled?.id);
     expect(h.prisma.rows('accountDeletionRequest')).toHaveLength(2);
+  });
+});
+describe('an account created by email, with no WhatsApp number (0144; owner, 2026-12-11)', () => {
+  it('gets its deletion code by email, in the asked language, and no WhatsApp message goes anywhere', async () => {
+    const h = harness();
+    const view = await h.service.start(h.principal(EMAIL_ONLY), { password: 'mariem-pw', language: 'ar' });
+
+    expect(view.status).toBe('awaiting_code');
+    expect(view.delivered).toBe(true);
+    expect(view.destinationMasked).toBe('m***@example.test');
+    expect(h.channel.messages).toHaveLength(0);
+
+    const sent = h.email.messages[0];
+    expect(sent.template).toBe('account.deletion');
+    expect(sent.to).toBe('mariem@example.test');
+    expect(sent.language).toBe('ar');
+    expect(sent.variables.code).toMatch(/^\d{6}$/);
+    expect(sent.variables.ttlMinutes).toBe('5');
+
+    const challenge = h.prisma.rows('otpChallenge')[0];
+    expect(challenge.purpose).toBe('account_deletion');
+    expect(challenge.destination).toBe('mariem@example.test');
+    expect(JSON.stringify(h.prisma.rows('accountDeletionRequest'))).not.toContain('mariem@');
+    expect(JSON.stringify(h.audits)).not.toContain('mariem@');
+  });
+
+  it('the emailed code deletes the login, and the notice that it is done goes by email too', async () => {
+    const h = harness();
+    await h.service.start(h.principal(EMAIL_ONLY), { password: 'mariem-pw', language: 'fr' });
+    const view = await h.service.confirm(h.principal(EMAIL_ONLY), h.lastEmailCode()!);
+
+    expect(view.status).toBe('completed');
+    const u = h.row('user', EMAIL_ONLY);
+    expect(u.email).toBeNull();
+    expect(u.emailVerifiedAt).toBeNull();
+    expect(u.deletedAt).not.toBeNull();
+
+    const notice = h.email.messages.find((m) => m.template === 'account.deleted')!;
+    expect(notice.to).toBe('mariem@example.test');
+    expect(notice.language).toBe('fr');
+    expect(notice.variables.what).toBe('votre identifiant');
+    expect(h.channel.messages).toHaveLength(0);
+
+    const audit = h.prisma.rows('auditLog').find((a) => a.entityType === 'AccountDeletionRequest' && a.action === 'delete')!;
+    expect(audit.reason).toBe('Login deleted by its holder after email code confirmation');
+  });
+
+  it('a verified WhatsApp number stays the channel: an account with both gets its code by WhatsApp only', async () => {
+    const h = harness();
+    Object.assign(h.row('user', EMPLOYEE), { email: 'moussa@example.test', emailVerifiedAt: new Date('2026-09-01T00:00:00Z') });
+    await h.service.start(h.principal(EMPLOYEE), { password: 'employee-pw' });
+    expect(h.channel.last?.to).toBe('+22231234568');
+    expect(h.email.messages).toHaveLength(0);
+  });
+
+  it('an unverified email is never used: no number and no verified address is refused as before, nothing created', async () => {
+    const h = harness();
+    Object.assign(h.row('user', NO_PHONE), { email: 'fatou@example.test', emailVerifiedAt: null });
+    await expect(h.service.start(h.principal(NO_PHONE), { password: 'fatou-pw' })).rejects.toSatisfy(
+      (e: unknown) => statusOf(e) === 409 && codeOf(e).code === 'whatsapp_number_required',
+    );
+    expect(h.email.messages).toHaveLength(0);
+    expect(h.prisma.rows('accountDeletionRequest')).toHaveLength(0);
+  });
+
+  it('with no email provider, it is refused before anything is created — and WhatsApp accounts are unaffected', async () => {
+    const h = harness({ emailOff: true });
+    await expect(h.service.start(h.principal(EMAIL_ONLY), { password: 'mariem-pw' })).rejects.toSatisfy(
+      (e: unknown) => statusOf(e) === 503 && codeOf(e).code === 'deletion_unavailable',
+    );
+    expect(h.prisma.rows('accountDeletionRequest')).toHaveLength(0);
+    expect(h.prisma.rows('otpChallenge')).toHaveLength(0);
+
+    const view = await h.service.start(h.principal(EMPLOYEE), { password: 'employee-pw' });
+    expect(view.delivered).toBe(true);
+  });
+
+  it('a number verified after the code went by email ends the request: the code no longer confirms anything', async () => {
+    const h = harness();
+    await h.service.start(h.principal(EMAIL_ONLY), { password: 'mariem-pw' });
+    const code = h.lastEmailCode()!;
+    Object.assign(h.row('user', EMAIL_ONLY), { phone: '+22231234599', phoneVerifiedAt: NOW });
+
+    await expect(h.service.confirm(h.principal(EMAIL_ONLY), code)).rejects.toSatisfy(
+      (e: unknown) => statusOf(e) === 409 && codeOf(e).code === 'number_changed',
+    );
+    expect(h.row('user', EMAIL_ONLY).deletedAt).toBeNull();
+    expect(h.prisma.rows('accountDeletionRequest')[0].status).toBe('failed');
+  });
+
+  it('a resend goes to the same address, and the new code is the one that works', async () => {
+    const h = harness();
+    await h.service.start(h.principal(EMAIL_ONLY), { password: 'mariem-pw' });
+    const first = h.lastEmailCode()!;
+    jest.setSystemTime(new Date(NOW.getTime() + 61_000));
+    await h.service.resend(h.principal(EMAIL_ONLY));
+    const second = h.lastEmailCode()!;
+    expect(h.email.messages.filter((m) => m.template === 'account.deletion').map((m) => m.to)).toEqual(['mariem@example.test', 'mariem@example.test']);
+
+    if (first !== second) {
+      await expect(h.service.confirm(h.principal(EMAIL_ONLY), first)).rejects.toBeTruthy();
+    }
+    expect((await h.service.confirm(h.principal(EMAIL_ONLY), second)).status).toBe('completed');
+  });
+
+  it('no other code is ever sent by email: a sign-in or verification code to an address is refused, not delivered', async () => {
+    const h = harness();
+    const outcome = await h.otp.request({ companyId: C1, userId: EMAIL_ONLY, purpose: 'phone_verification', destination: 'mariem@example.test' });
+    expect(outcome.ok && outcome.challenge.delivered).toBe(false);
+    expect(h.email.messages).toHaveLength(0);
   });
 });

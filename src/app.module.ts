@@ -17,6 +17,7 @@ import { requestLogOptions } from './common/http/request-log';
 import { TenantModule } from './common/tenant/tenant.module';
 import { EntitlementModule } from './entitlement/entitlement.module';
 import { PlatformModule } from './platform/platform.module';
+import { ApplePurchaseModule } from './billing/apple/apple-purchase.module';
 import { StaffModule } from './staff/staff.module';
 import { EntitlementInterceptor } from './entitlement/entitlement.interceptor';
 import { ActivityGateInterceptor } from './entitlement/activity-gate.interceptor';
@@ -124,6 +125,7 @@ import { ActingOwnerModule } from './acting-owner/acting-owner.module';
     AuthModule,
     EntitlementModule,
     PlatformModule,
+    ApplePurchaseModule,
     StaffModule,
     NotificationsModule,
     TrackingModule,

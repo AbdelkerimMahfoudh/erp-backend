@@ -1,4 +1,6 @@
 import { Inject, Injectable, Logger, Optional, forwardRef } from '@nestjs/common';
+import { coveredFrom } from './coverage-gaps';
+import { reconsiderHeldSeatsTx } from '../billing/apple/held-seats';
 import { EntitlementService } from './entitlement.service';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
@@ -32,7 +34,16 @@ export interface BranchStatus {
   trialEndsAt: string | null;
   paidUntil: string | null;
   complimentaryUntil: string | null;
+  /** 0140: Apple Sandbox access (App Review), shown apart from paid time. */
+  sandboxUntil: string | null;
+  /** 0139: what the store does — the App Store product that renews it. */
+  activity: 'electronics' | 'money_agent' | 'both';
   graceEndsAt: string | null;
+  /**
+   * 0143 (D5): the paid intervals from now, split around refund gaps. Shown as separate ranges — never one "active
+   * until" across a gap. One entry when there is no gap.
+   */
+  paidCoverage: Array<{ startsAt: string; endsAt: string }>;
 }
 
 export const BRANCH_WRITE_BLOCKED = 'BRANCH_ENTITLEMENT_WRITE_BLOCKED';
@@ -108,6 +119,7 @@ export class BranchEntitlementService {
     }
     const facts = branch.entitlement ? factsOf(branch.entitlement) : null;
     const now = this.clock.now();
+    if (facts?.paidUntil && facts.paidUntil > now) facts.gaps = await this.gapsAfter(branchId, now, db);
     // A store with no row of its own follows the business, as every store did before 0132 — a store opened outside
     // the per-branch flows is never locked by the change. The trial alone is never inherited: it is the first store's.
     if (!facts && this.business) {
@@ -145,7 +157,7 @@ export class BranchEntitlementService {
     const stores = await db.branch.findMany({
       where: { companyId, type: 'store', deletedAt: null },
       orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
-      select: { id: true, name: true, nameAr: true },
+      select: { id: true, name: true, nameAr: true, activity: true },
     });
     const out: BranchStatus[] = [];
     for (const b of stores) {
@@ -155,15 +167,23 @@ export class BranchEntitlementService {
         branchId: binToUuid(b.id),
         name: b.name,
         nameAr: b.nameAr,
+        activity: b.activity,
         state: s.state,
         canWrite: branchCanWrite(s.state),
         trialEndsAt: s.facts?.trialEndsAt?.toISOString() ?? null,
         paidUntil: s.facts?.paidUntil?.toISOString() ?? null,
         complimentaryUntil: s.facts?.complimentaryUntil?.toISOString() ?? null,
+        sandboxUntil: s.facts?.sandboxUntil?.toISOString() ?? null,
         graceEndsAt: s.graceEndsAt?.toISOString() ?? null,
+        paidCoverage: coveredFrom(this.clock.now(), s.facts?.paidUntil ?? null, s.facts?.gaps ?? []).map((c) => ({ startsAt: c.startsAt.toISOString(), endsAt: c.endsAt.toISOString() })),
       });
     }
     return out;
+  }
+
+  /** 0143: the refund gaps of a store not yet over. */
+  async gapsAfter(branchId: Buffer, now: Date, db: Db = this.prisma): Promise<Array<{ startsAt: Date; endsAt: Date }>> {
+    return db.branchCoverageGap.findMany({ where: { branchId, endsAt: { gt: now } }, orderBy: { startsAt: 'asc' }, select: { startsAt: true, endsAt: true } });
   }
 
   /** Whether at least one store of the business can write: the gate for business-wide changes. */
@@ -184,10 +204,13 @@ export class BranchEntitlementService {
    */
   async applyPaidTx(
     tx: Prisma.TransactionClient,
-    input: { companyId: Buffer; branchId: Buffer; months: number; amount: number | null; paymentId: Buffer | null; proofId: Buffer | null; actor: string; now: Date },
+    input: { companyId: Buffer; branchId: Buffer; months: number; amount: number | null; paymentId: Buffer | null; proofId: Buffer | null; actor: string; now: Date; appleTransactionId?: string; sandbox?: { maxUntil: Date } },
   ): Promise<{ applied: boolean; startsAt: Date; endsAt: Date }> {
     const { companyId, branchId, now } = input;
-    const prior = input.proofId
+    if (input.sandbox) return this.applySandboxTx(tx, { companyId, branchId, months: input.months, now, maxUntil: input.sandbox.maxUntil });
+    const prior = input.appleTransactionId
+      ? await tx.branchPeriod.findFirst({ where: { appleTransactionId: input.appleTransactionId } })
+      : input.proofId
       ? await tx.branchPeriod.findFirst({ where: { paymentProofId: input.proofId, branchId } })
       : input.paymentId
         ? await tx.branchPeriod.findFirst({ where: { paymentId: input.paymentId, branchId } })
@@ -207,7 +230,8 @@ export class BranchEntitlementService {
         id: newUuidV7Bin(),
         companyId,
         branchId,
-        source: 'payment',
+        source: input.appleTransactionId ? 'apple' : 'payment',
+        appleTransactionId: input.appleTransactionId ?? null,
         months: input.months,
         startsAt,
         endsAt,
@@ -218,6 +242,29 @@ export class BranchEntitlementService {
       },
     });
     await this.syncCompanyEnd(tx, companyId);
+    // R1: the store's paid coverage changed — any seat purchase held for it is looked at again, here and now.
+    await reconsiderHeldSeatsTx(tx, { companyId, branchId, now });
+    return { applied: true, startsAt, endsAt };
+  }
+
+  /**
+   * 0140: an Apple Sandbox purchase on the production server (App Review). Opens the store through `sandbox_until` only:
+   * no paid period, no change to `paid_until` or the business's period end, and capped at `maxUntil`. Exactly-once is
+   * the caller's (the Apple transaction row, written in the same transaction).
+   */
+  private async applySandboxTx(tx: Prisma.TransactionClient, input: { companyId: Buffer; branchId: Buffer; months: number; now: Date; maxUntil: Date }) {
+    const { companyId, branchId, now } = input;
+    await tx.$queryRaw(Prisma.sql`SELECT id FROM branch_entitlements WHERE branch_id = ${branchId} FOR UPDATE`);
+    const row = await tx.branchEntitlement.findUnique({ where: { branchId }, select: { sandboxUntil: true } });
+    const startsAt = row?.sandboxUntil && row.sandboxUntil > now ? row.sandboxUntil : now;
+    const wanted = addMonths(startsAt, input.months);
+    const endsAt = wanted < input.maxUntil ? wanted : input.maxUntil;
+    await tx.branchEntitlement.upsert({
+      where: { branchId },
+      create: { id: newUuidV7Bin(), companyId, branchId, sandboxUntil: endsAt },
+      update: { sandboxUntil: endsAt, version: { increment: 1 } },
+    });
+    await reconsiderHeldSeatsTx(tx, { companyId, branchId, now });
     return { applied: true, startsAt, endsAt };
   }
 
@@ -305,8 +352,8 @@ export class BranchEntitlementService {
   }
 }
 
-function factsOf(r: { trialEndsAt: Date | null; paidUntil: Date | null; complimentary: boolean; complimentaryUntil: Date | null }): BranchFacts {
-  return { trialEndsAt: r.trialEndsAt, paidUntil: r.paidUntil, complimentary: r.complimentary, complimentaryUntil: r.complimentaryUntil };
+function factsOf(r: { trialEndsAt: Date | null; paidUntil: Date | null; complimentary: boolean; complimentaryUntil: Date | null; sandboxUntil?: Date | null }): BranchFacts {
+  return { trialEndsAt: r.trialEndsAt, paidUntil: r.paidUntil, complimentary: r.complimentary, complimentaryUntil: r.complimentaryUntil, sandboxUntil: r.sandboxUntil ?? null };
 }
 
 function later(a: Date | null, b: Date | null): Date | null {
@@ -366,6 +413,7 @@ export async function inheritCompanyTimelineTx(tx: Prisma.TransactionClient, inp
       note: 'Opened by the Super Admin: the business’s timeline.',
     },
   });
+  await reconsiderHeldSeatsTx(tx, { companyId: input.companyId, branchId: input.branchId, now: input.now });
 }
 
 export async function followCompanyTimelineTx(tx: Prisma.TransactionClient, input: { companyId: Buffer; actor: string; now: Date }): Promise<void> {
@@ -400,5 +448,6 @@ export async function followCompanyTimelineTx(tx: Prisma.TransactionClient, inpu
         note: 'The Super Admin’s decision for the business.',
       },
     });
+    await reconsiderHeldSeatsTx(tx, { companyId: input.companyId, branchId: b.id, now: input.now });
   }
 }

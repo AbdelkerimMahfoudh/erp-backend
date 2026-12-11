@@ -32,7 +32,8 @@ export interface SeatCensus {
   branches: BranchSeatUsage[];
 }
 
-export async function seatCensus(db: CensusClient, companyId: Buffer): Promise<SeatCensus> {
+/** `at`: the moment counted. A dated seat (0141, bought through Apple) holds only while starts_at <= at < ends_at. */
+export async function seatCensus(db: CensusClient, companyId: Buffer, at: Date = new Date()): Promise<SeatCensus> {
   const branches = await db.branch.findMany({
     where: { companyId, isActive: true, deletedAt: null },
     // The activity rides along (D154): billing prices each branch by it, and
@@ -60,6 +61,7 @@ export async function seatCensus(db: CensusClient, companyId: Buffer): Promise<S
       AND kind = 'seat'
       AND branch_id IS NOT NULL
       AND status IN ('paid', 'granted')
+      AND (ends_at IS NULL OR (starts_at <= ${at} AND ends_at > ${at}))
     GROUP BY branch_id, status
   `;
 

@@ -223,7 +223,7 @@ describe('tenant resolution from the credential (CP3)', () => {
     const result = await service.login({ identifier: shared, password: 'pw' } as never, {});
 
     expect('status' in result && result.status).toBe('choose_account');
-    if (!('status' in result)) throw new Error('expected a chooser');
+    if (!('status' in result) || result.status !== 'choose_account') throw new Error('expected a chooser');
     expect(result.accounts).toHaveLength(2);
     expect(result.accounts[0].stores).toEqual([{ name: 'Centre', nameAr: null }]);
     // Purpose-bound and short-lived: it names shops, so it must not linger.
@@ -420,3 +420,45 @@ describe('repeated invalid claims on this user’s own devices cannot grow the d
 });
 
 
+
+// ─────────────────────────── docs/132: an unfinished registration ───────────────────
+
+describe('signing in to a registration whose contact was never verified (docs/132)', () => {
+  function withRegistration(pending: { userId: Buffer } | null, owner = user(COMPANY_A, 'owner')) {
+    const built = makeService({ users: [owner] });
+    const issue = jest.fn(async () => ({ token: 'continuation-token', expiresAt: '2026-12-11T16:00:00.000Z' }));
+    const pendingOwnerFor = jest.fn(async () =>
+      pending ? { companyId: COMPANY_A, userId: pending.userId, destinationMasked: '***3839', channel: 'phone' as const } : null,
+    );
+    const moduleRef = { get: jest.fn((cls: { name: string }) => (cls.name === 'RegistrationService' ? { pendingOwnerFor } : { issue })) };
+    (built.service as unknown as { moduleRef: unknown }).moduleRef = moduleRef;
+    return { ...built, issue };
+  }
+
+  it('answers with the continuation, not a session, when the password matched its Owner', async () => {
+    const owner = user(COMPANY_A, 'owner');
+    const { service, sessions, issue } = withRegistration({ userId: owner.id }, owner);
+    const result = await service.login({ identifier: personalIdFor('owner'), password: 'pw' } as never, {});
+    expect('status' in result && result.status).toBe('verify_contact');
+    if (!('status' in result) || result.status !== 'verify_contact') throw new Error('expected verify_contact');
+    expect(result.continuation.token).toBe('continuation-token');
+    expect(result.verification).toEqual({ destination: '***3839', channel: 'phone' });
+    expect(issue).toHaveBeenCalledTimes(1);
+    expect(sessions.create).not.toHaveBeenCalled();
+  });
+
+  it('signs in as before once nothing is left to verify', async () => {
+    const { service, sessions } = withRegistration(null);
+    const result = await doLogin(service);
+    expect(result.accessToken).toBeTruthy();
+    expect(sessions.create).toHaveBeenCalled();
+  });
+
+  it('never resumes on a wrong password', async () => {
+    const o = user(COMPANY_A, 'owner');
+    const built = withRegistration({ userId: o.id }, o);
+    built.hashing.verify.mockResolvedValue(false as never);
+    await expect(built.service.login({ identifier: personalIdFor('owner'), password: 'nope' } as never, {})).rejects.toThrow('Invalid credentials');
+    expect(built.issue).not.toHaveBeenCalled();
+  });
+});

@@ -1,0 +1,11 @@
+[
+  {
+    "advisory": "GHSA-2756-j7rr-9464",
+    "package": "unzipper",
+    "version": "0.10.14",
+    "allowDerived": [{ "package": "exceljs", "version": "4.4.0" }],
+    "evidence": "docs/127 §1.2; source-pattern guard src/imports/unzipper-exposure.spec.ts",
+    "reviewBy": "2027-03-09",
+    "removeWhen": "exceljs ships a release whose unzipper is >= 0.12.4 and its streaming reader works, or exceljs is replaced"
+  }
+]

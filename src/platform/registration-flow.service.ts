@@ -13,10 +13,12 @@ import { AcquisitionService, AcquisitionUnavailableException } from '../acquisit
 import { randomBytes } from 'node:crypto';
 import { PrismaService } from '../prisma/prisma.service';
 import { HashingService } from '../common/security/hashing.service';
-import { newUuidV7Bin } from '../common/utils/uuid.util';
+import { newUuidV7Bin, uuidToBin } from '../common/utils/uuid.util';
 import { generateIntentToken, hashIntentToken, maskPhone } from '../auth/otp/otp-code.util';
 import { ContactVerificationService } from './contact-verification.service';
 import { claimedBy, OwnerIdentityTakenError } from './owner-identity/owner-identity';
+
+type RegistrationDoor = { source: Extract<ConsentSource, 'mobile_registration' | 'website_registration'>; ip?: string | null };
 
 /**
  * A business registering itself — the one flow behind both of its doors (0095, the owner's decision Q1 of
@@ -60,7 +62,7 @@ export class RegistrationFlowService {
    * Create the business, its Owner and its pending subscription, and hand back the continuation that finishes it.
    * `door` is the controller's, never the request's: where the WhatsApp consent was given, and the address it came from.
    */
-  async register(dto: RegisterDto, door: { source: Extract<ConsentSource, 'mobile_registration' | 'website_registration'>; ip?: string | null }) {
+  async register(dto: RegisterDto, door: RegistrationDoor) {
     /*
      * Before anything is created (2026-10-05). A registration can only finish
      * by proving the contact, so a server that cannot send that code must
@@ -74,7 +76,10 @@ export class RegistrationFlowService {
      * An email address given beside it is optional, verified later from the
      * account if the Owner wants it, and asks nothing of this server now — so
      * only the number can refuse a registration.
+     *
+     * 0141 (owner, 2026-12-08): verifying by EMAIL is the other normal option — see `registerByEmail`.
      */
+    if (dto.verifyBy === 'email') return this.registerByEmail(dto, door);
     const phone = dto.phone?.trim() ? normalisePhone(dto.phone) : null;
     if (!phone) {
       throw new BadRequestException('Give your WhatsApp number — it is how your account is verified and how Dukan ERP reaches you.');
@@ -100,6 +105,41 @@ export class RegistrationFlowService {
         unavailableContacts,
       });
     }
+    return this.create(dto, door, {
+      phone,
+      email: dto.email?.trim() ? normaliseEmail(dto.email) : null,
+      consent: { version: consentVersion, locale: consentLocale },
+    });
+  }
+
+  /**
+   * Verify by email (0141): the email is the contact and no phone number is taken (see `RegisterDto.verifyBy`). The
+   * same refusal before anything is saved when no real email provider is on, and the same code service afterwards —
+   * same expiry, single use, send and attempt limits as a WhatsApp code.
+   */
+  private async registerByEmail(dto: RegisterDto, door: RegistrationDoor) {
+    const email = dto.email?.trim() ? normaliseEmail(dto.email) : null;
+    if (!email) throw new BadRequestException('Give your email address — the code that verifies your account is sent there.');
+    if (dto.phone?.trim()) {
+      throw new BadRequestException('Leave the WhatsApp number out when verifying by email — add and verify it later from your account.');
+    }
+    if (!this.delivery.canDeliver('email', email)) {
+      const unavailableContacts: ContactChannel[] = ['email'];
+      throw new ServiceUnavailableException({
+        code: 'registration_unavailable',
+        message: 'Registration cannot be completed right now: a verification code cannot be sent by email. Nothing was saved.',
+        unavailableContacts,
+      });
+    }
+    return this.create({ ...dto, phone: undefined }, door, { phone: null, email, consent: null });
+  }
+
+  private async create(
+    dto: RegisterDto,
+    door: RegistrationDoor,
+    contact: { phone: string | null; email: string | null; consent: { version: string; locale: 'en' | 'ar' | 'fr' } | null },
+  ) {
+    const { phone, email } = contact;
 
     /*
      * Where the business came from (0103, D221), if anywhere: at most one source, and a caller who has spent their
@@ -118,8 +158,7 @@ export class RegistrationFlowService {
     // number and the email alike; the route's throttle limits the probing, and each refusal is audited without the contact.
     if (this.prisma) {
       const seen = await this.prisma.registrationAttempt.findUnique({ where: { idempotencyKey: dto.idempotencyKey }, select: { companyId: true } });
-      const email = dto.email?.trim() ? normaliseEmail(dto.email) : null;
-      const taken = !seen?.companyId && ((await claimedBy(this.prisma, 'phone', phone)) ? 'phone' : email && (await claimedBy(this.prisma, 'email', email)) ? 'email' : null);
+      const taken = !seen?.companyId && (phone && (await claimedBy(this.prisma, 'phone', phone)) ? 'phone' : email && (await claimedBy(this.prisma, 'email', email)) ? 'email' : null);
       if (taken) await this.refuseTakenContact(taken, door.ip ?? null);
     }
 
@@ -147,7 +186,7 @@ export class RegistrationFlowService {
       if (e instanceof OwnerIdentityTakenError) return null;
       throw e;
     });
-    if (!result) return this.refuseTakenContact('phone', door.ip ?? null);
+    if (!result) return this.refuseTakenContact(phone ? 'phone' : 'email', door.ip ?? null);
 
     /*
      * A continuation, never a session.
@@ -166,11 +205,11 @@ export class RegistrationFlowService {
     // The agreement is recorded against the Owner it belongs to, with the language it was shown in and an audit event,
     // before the code is sent — PENDING (D213): it authorises only that code, and becomes the consent in force only when
     // the number is verified. A retry of the same registration writes nothing new: it is the same agreement.
-    if (owner) {
+    if (owner && phone && contact.consent && this.whatsappRecords) {
       await this.whatsappRecords.recordPending({
         number: phone,
-        version: consentVersion,
-        locale: consentLocale,
+        version: contact.consent.version,
+        locale: contact.consent.locale,
         companyId: owner.companyId,
         userId: owner.userId,
         source: door.source,
@@ -210,7 +249,7 @@ export class RegistrationFlowService {
    * Owner record rather than the request, so a stolen continuation cannot
    * redirect a code somewhere else.
    */
-  async startVerification(dto: ContinueStartDto) {
+  async startVerification(dto: ContinueStartDto, ip: string | null = null) {
     const hold = await this.holdOf(dto.continuation);
     if (hold) {
       const started = await this.verification!.start(hold.destination, dto.language);
@@ -225,6 +264,8 @@ export class RegistrationFlowService {
       // exist.
       throw new BadRequestException('That registration cannot be continued.');
     }
+    // 0141: which channel carried the code, for WhatsApp and email alike — never the code or the full contact.
+    await this.audit?.record({ admin: null, actor: 'registration', action: 'registration.verification_sent', targetType: 'Registration', after: { channel: result.destination.includes('@') ? 'email' : 'phone' }, ip });
     return { delivery: result.delivery };
   }
 
@@ -252,6 +293,7 @@ export class RegistrationFlowService {
     if (!result.ok) {
       throw new BadRequestException('That code did not match.');
     }
+    await this.audit?.record({ admin: null, actor: 'registration', action: 'registration.verified', targetType: 'Company', targetId: uuidToBin(result.companyId), after: { channel: result.channel }, ip: context.ip ?? null });
     return {
       accessToken: result.accessToken,
       refreshToken: result.refreshToken,

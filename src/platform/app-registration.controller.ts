@@ -39,8 +39,8 @@ export class AppRegistrationController {
   @Post('register/verify/start')
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Send the code that finishes this registration, to the contact the Owner gave' })
-  continueStart(@Body() dto: ContinueStartDto) {
-    return this.flow.startVerification(dto);
+  continueStart(@Body() dto: ContinueStartDto, @Req() req: Request) {
+    return this.flow.startVerification(dto, req.ip ?? null);
   }
 
   @Public()

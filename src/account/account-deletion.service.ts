@@ -8,9 +8,9 @@ import {
 } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { HashingService } from '../common/security/hashing.service';
-import { OtpService, RequestOutcome } from '../auth/otp/otp.service';
-import { maskPhone } from '../auth/otp/otp-code.util';
+import { OtpService, RequestOutcome, isEmailDestination, maskOtpDestination } from '../auth/otp/otp.service';
 import { WHATSAPP_CHANNEL, WhatsAppChannel } from '../messaging/whatsapp-channel';
+import { EMAIL_CHANNEL, type EmailChannel } from '../messaging/email-channel';
 import { ACCOUNT_DELETED_TEMPLATE, MessageLanguage } from '../messaging/templates';
 import { binToUuid, newUuidV7Bin, uuidToBin } from '../common/utils/uuid.util';
 import { generatePersonalId } from '../auth/identifier';
@@ -27,10 +27,12 @@ import {
 } from './deletion-rules';
 
 /**
- * Account deletion, confirmed by a WhatsApp code (docs/64).
+ * Account deletion, confirmed by a code (docs/64): to the account's verified WhatsApp number, or — for an account that
+ * has none, one created by email (0141) — to its verified email (0144; owner, 2026-12-11). A number, when there is
+ * one, is always the channel; email never replaces it.
  *
  * The rule the whole file enforces: **nothing is deleted unless a single-use
- * deletion code was sent to the account's verified WhatsApp number and typed
+ * deletion code was sent to the account's verified contact and typed
  * back by the account holder.** There is no other path. The executor
  * (`execute`) re-reads the request and its challenge inside the transaction
  * and refuses unless the challenge is a verified `account_deletion` challenge
@@ -105,6 +107,36 @@ function refuse(status: HttpStatus, code: string, message: string, extra: Record
   return new HttpException({ code, message, ...extra }, status);
 }
 
+/** Where a person's deletion code goes. */
+export interface DeletionContact {
+  channel: 'whatsapp' | 'email';
+  destination: string;
+}
+
+/**
+ * The verified WhatsApp number; with none, the verified email (0144). Null when neither is verified: nothing is
+ * substituted, and an unverified contact is never used.
+ */
+export function deletionContact(user: {
+  phone: string | null;
+  phoneVerifiedAt: Date | null;
+  email: string | null;
+  emailVerifiedAt: Date | null;
+}): DeletionContact | null {
+  if (user.phone && user.phoneVerifiedAt) return { channel: 'whatsapp', destination: user.phone };
+  if (user.email && user.emailVerifiedAt) return { channel: 'email', destination: user.email };
+  return null;
+}
+
+/** The contact the code went to is no longer this person's, said for the channel it went by. */
+function contactChanged(channel: DeletionContact['channel'] | null): HttpException {
+  return refuse(
+    HttpStatus.CONFLICT,
+    'number_changed',
+    channel === 'email' ? 'Your email address changed. Verify it and start again.' : 'Your WhatsApp number changed. Verify it and start again.',
+  );
+}
+
 /** The localised phrase for what was deleted, in the completion message. */
 const DELETED_WHAT: Record<MessageLanguage, Record<AccountDeletionKind, string>> = {
   en: { personal_login: 'your login', company_closure: 'your business and every login in it' },
@@ -122,7 +154,13 @@ export class AccountDeletionService {
     private readonly otp: OtpService,
     @Inject(WHATSAPP_CHANNEL) private readonly channel: WhatsAppChannel,
     @Optional() @Inject(STORAGE_PROVIDER) private readonly storage?: StorageProvider,
+    @Optional() @Inject(EMAIL_CHANNEL) private readonly email?: EmailChannel,
   ) {}
+
+  /** Whether a code can reach this contact now: WhatsApp for a number, the email provider for an address. */
+  private canSendTo(contact: DeletionContact): boolean {
+    return contact.channel === 'email' ? this.otp.canDeliverEmail : this.otp.canDeliver;
+  }
 
   // ------------------------------------------------------------------ reads
 
@@ -159,13 +197,13 @@ export class AccountDeletionService {
   // ----------------------------------------------------------------- start
 
   /**
-   * Ask to delete: the password again, then a code to the verified number.
+   * Ask to delete: the password again, then a code to the verified number — or, with none, the verified email (0144).
    *
    * Refuses, in order: a wrong password (generic, timing-even), a server that
-   * cannot send codes at all — before the number, so a login without one is not
-   * sent to verify a number that could not be verified either — and a login
-   * with no verified WhatsApp number (the only channel; nothing is
-   * substituted). Nothing is created by a refusal. A request that is already
+   * cannot send codes to the contact at all — before asking for a contact, so a
+   * login without one is not sent to verify a contact that could not be reached
+   * either — and a login with no verified WhatsApp number and no verified email
+   * (nothing unverified is substituted). Nothing is created by a refusal. A request that is already
    * open is returned as it is rather than replaced, so a double tap sends one
    * code.
    */
@@ -175,19 +213,20 @@ export class AccountDeletionService {
   ): Promise<DeletionRequestView> {
     const now = new Date();
     const user = await this.reauthenticate(p, input.password);
+    const contact = deletionContact(user);
 
-    if (!this.otp.canDeliver) {
+    if (contact ? !this.canSendTo(contact) : !this.otp.canDeliver) {
       throw refuse(
         HttpStatus.SERVICE_UNAVAILABLE,
         'deletion_unavailable',
         'Deletion codes cannot be sent by this server right now. Nothing was changed.',
       );
     }
-    if (!user.phone || !user.phoneVerifiedAt) {
+    if (!contact) {
       throw refuse(
         HttpStatus.CONFLICT,
         'whatsapp_number_required',
-        'Add and verify your WhatsApp number first. The deletion code is sent only there.',
+        'Add and verify your WhatsApp number first. The deletion code is sent there.',
       );
     }
 
@@ -216,7 +255,7 @@ export class AccountDeletionService {
           userId: p.userId,
           kind,
           status: 'awaiting_code',
-          destinationMasked: maskPhone(user.phone),
+          destinationMasked: maskOtpDestination(contact.destination),
           language,
           activeKey: p.userId,
           clientUuid: input.clientUuid ? uuidToBin(input.clientUuid) : null,
@@ -233,8 +272,8 @@ export class AccountDeletionService {
       throw e;
     }
 
-    await this.audit(p, id, 'create', { kind, destination: created.destinationMasked }, 'Account deletion requested');
-    return this.send(created, user.phone, language, `deletion:${binToUuid(id)}`);
+    await this.audit(p, id, 'create', { kind, destination: created.destinationMasked, channel: contact.channel }, 'Account deletion requested');
+    return this.send(created, contact.destination, language, `deletion:${binToUuid(id)}`);
   }
 
   // ---------------------------------------------------------------- resend
@@ -247,11 +286,15 @@ export class AccountDeletionService {
       throw refuse(HttpStatus.GONE, 'request_expired', 'This request has expired. Start again with your password.');
     }
     const user = await this.loadUser(p);
-    if (!user?.phone || !user.phoneVerifiedAt) {
+    const contact = user ? deletionContact(user) : null;
+    const sentTo = await this.challengeOf(open);
+    // The contact must still be the one the request's code went to: a number added meanwhile moves the channel, and
+    // the request starts again rather than switching under the person.
+    if (!contact || (sentTo && sentTo.destination !== contact.destination)) {
       await this.markFailed(open.id, 'number_changed');
-      throw refuse(HttpStatus.CONFLICT, 'number_changed', 'Your WhatsApp number changed. Verify it and start again.');
+      throw contactChanged(sentTo && isEmailDestination(sentTo.destination) ? 'email' : (contact?.channel ?? null));
     }
-    if (!this.otp.canDeliver) {
+    if (!this.canSendTo(contact)) {
       throw refuse(HttpStatus.SERVICE_UNAVAILABLE, 'deletion_unavailable', 'Deletion codes cannot be sent right now.');
     }
 
@@ -273,7 +316,7 @@ export class AccountDeletionService {
         companyId: p.companyId,
         userId: p.userId,
         purpose: 'account_deletion',
-        destination: user.phone,
+        destination: contact.destination,
         language: lang,
       });
     }
@@ -309,12 +352,13 @@ export class AccountDeletionService {
       throw refuse(HttpStatus.CONFLICT, 'code_not_active', 'No code is active for this request. Ask for a new one.');
     }
 
-    // The number the code went to must still be this person's verified number.
+    // The contact the code went to must still be this person's verified contact — the same one, by the same channel.
     const user = await this.loadUser(p);
+    const contact = user ? deletionContact(user) : null;
     const challenge = await this.challengeOf(latest);
-    if (!user?.phone || !user.phoneVerifiedAt || !challenge || challenge.destination !== user.phone) {
+    if (!contact || !challenge || challenge.destination !== contact.destination) {
       await this.markFailed(latest.id, 'number_changed');
-      throw refuse(HttpStatus.CONFLICT, 'number_changed', 'Your WhatsApp number changed. Verify it and start again.');
+      throw contactChanged(challenge && isEmailDestination(challenge.destination) ? 'email' : (contact?.channel ?? null));
     }
 
     const verdict = await this.otp.verify({ companyId: p.companyId, userId: p.userId, challengeId: latest.challengeId, code });
@@ -439,10 +483,9 @@ export class AccountDeletionService {
               entityId: requestId,
               action: 'delete',
               after: { kind: request.kind, ...summary } as Prisma.InputJsonValue,
-              reason:
-                request.kind === 'company_closure'
-                  ? 'Business closed by its Owner after WhatsApp code confirmation'
-                  : 'Login deleted by its holder after WhatsApp code confirmation',
+              reason: `${request.kind === 'company_closure' ? 'Business closed by its Owner' : 'Login deleted by its holder'} after ${
+                isEmailDestination(challenge!.destination) ? 'email' : 'WhatsApp'
+              } code confirmation`,
             },
           });
           return { request, destination: challenge!.destination, receiptKeys };
@@ -747,8 +790,25 @@ export class AccountDeletionService {
     kind: AccountDeletionKind,
     requestId: Buffer,
   ): Promise<void> {
-    if (!this.channel.isEnabled) return;
     const lang: MessageLanguage = language in DELETED_WHAT ? language : 'en';
+    if (isEmailDestination(destination)) {
+      // The code went by email (0144): so does the notice that the deletion is done.
+      if (!this.email?.isEnabled) return;
+      try {
+        const result = await this.email.send({
+          to: destination,
+          template: 'account.deleted',
+          language: lang,
+          variables: { what: DELETED_WHAT[lang][kind] },
+          idempotencyKey: `deleted:${binToUuid(requestId)}`,
+        });
+        if (result.status !== 'accepted') this.logger.warn(`Deletion completion email not accepted for ${binToUuid(requestId)}: ${result.reason}`);
+      } catch {
+        this.logger.warn(`Deletion completion email failed for ${binToUuid(requestId)}`);
+      }
+      return;
+    }
+    if (!this.channel.isEnabled) return;
     try {
       const result = await this.channel.send({
         to: destination,
@@ -780,7 +840,7 @@ export class AccountDeletionService {
   private loadUser(p: DeletionPrincipal) {
     return this.prisma.user.findFirst({
       where: { id: p.userId, companyId: p.companyId, deletedAt: null },
-      select: { id: true, companyId: true, phone: true, phoneVerifiedAt: true, passwordHash: true, isActive: true },
+      select: { id: true, companyId: true, phone: true, phoneVerifiedAt: true, email: true, emailVerifiedAt: true, passwordHash: true, isActive: true },
     });
   }
 

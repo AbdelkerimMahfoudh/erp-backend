@@ -159,6 +159,9 @@ export const envValidationSchema = Joi.object({
   // essential email (codes); not a reflection of Brevo's own account count.
   EMAIL_DAILY_SAFETY_LIMIT: Joi.number().integer().min(1).max(1_000_000).default(300),
   EMAIL_DAILY_RESERVE: Joi.number().integer().min(0).max(1_000_000).default(50),
+  // Staging only (docs/132): the test addresses and @domains real email may reach. Required there with smtp/resend;
+  // must be empty in production (email-allowlist.ts).
+  EMAIL_ALLOWED_RECIPIENTS: Joi.string().allow('').default(''),
   EMAIL_RECIPIENT_DAILY_LIMIT: Joi.number().integer().min(1).max(1000).default(20),
   // Message records (D181 §7): metadata kept this long, then deleted.
   MESSAGE_LOG_RETENTION_DAYS: Joi.number().integer().min(7).max(730).default(180),

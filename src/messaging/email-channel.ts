@@ -27,6 +27,8 @@ export type EmailTemplateKey =
   | 'staff.invitation'
   | 'password.recovery'
   | 'security.alert'
+  | 'account.deletion'
+  | 'account.deleted'
   | SubscriptionEmailKey
   | 'delivery.check';
 
@@ -88,8 +90,8 @@ interface EmailTemplate {
   variables: readonly string[];
   /**
    * Wired to a flow, or held for one that does not exist yet. A held template cannot be sent: there is no
-   * password-recovery flow and no security-alert trigger in the backend today, and deletion codes go by WhatsApp
-   * only — email deletion codes are not approved (docs/24).
+   * password-recovery flow in the backend today. Deletion codes go by WhatsApp to an account that has a verified number,
+   * and by email only to an account that has none — one created by email (0141; owner, 2026-12-11).
    */
   wired: boolean;
   subject: Record<MessageLanguage, string>;
@@ -318,6 +320,34 @@ export const EMAIL_TEMPLATES: Record<EmailTemplateKey, EmailTemplate> = {
       en: '{what} on your Dukan ERP account at {when}. If this was not you, change your password and contact your business owner.',
       fr: '{what} sur votre compte Dukan ERP le {when}. Si ce n’était pas vous, changez votre mot de passe et contactez le propriétaire de votre commerce.',
       ar: '{what} على حسابك في Dukan ERP بتاريخ {when}. إن لم تكن أنت، فغيّر كلمة مرورك وتواصل مع مالك متجرك.',
+    },
+  },
+  /*
+   * Account deletion for an account with no WhatsApp number (0144; owner, 2026-12-11): the code says what it is for
+   * and that confirming cannot be undone, as the WhatsApp deletion template does; the notice says it is done.
+   */
+  'account.deletion': {
+    sender: 'verification',
+    essential: true,
+    variables: ['code', 'ttlMinutes'],
+    wired: true,
+    subject: { en: 'Your Dukan ERP account deletion code', fr: 'Votre code de suppression de compte Dukan ERP', ar: 'رمز حذف حسابك في Dukan ERP' },
+    body: {
+      en: 'Your code to delete your Dukan ERP account is {code}. It expires in {ttlMinutes} minutes. Entering it in the app deletes the account permanently; this cannot be undone. If you did not ask to delete your account, do not share this code and change your password.\n\nDukan ERP is developed and operated by TSX-MR.',
+      fr: 'Votre code pour supprimer votre compte Dukan ERP est {code}. Il expire dans {ttlMinutes} minutes. Le saisir dans l’application supprime le compte définitivement ; cette action est irréversible. Si vous n’avez pas demandé la suppression de votre compte, ne partagez pas ce code et changez votre mot de passe.\n\nDukan ERP est développé et exploité par TSX-MR.',
+      ar: 'رمز حذف حسابك في Dukan ERP هو {code}. تنتهي صلاحيته خلال {ttlMinutes} دقائق. إدخاله في التطبيق يحذف الحساب نهائيًا، ولا يمكن التراجع عن ذلك. إن لم تطلب حذف حسابك، فلا تشارك هذا الرمز وغيّر كلمة مرورك.\n\nتطوّر TSX-MR منصة Dukan ERP وتشغّلها.',
+    },
+  },
+  'account.deleted': {
+    sender: 'verification',
+    essential: true,
+    variables: ['what'],
+    wired: true,
+    subject: { en: 'Your Dukan ERP account was deleted', fr: 'Votre compte Dukan ERP a été supprimé', ar: 'تم حذف حسابك في Dukan ERP' },
+    body: {
+      en: 'As you confirmed, {what} on Dukan ERP has been deleted. Records the law requires us to keep for accounting are kept without your name or contact details.\n\nDukan ERP is developed and operated by TSX-MR.',
+      fr: 'Comme vous l’avez confirmé, {what} sur Dukan ERP a été supprimé. Les écritures que la loi nous impose de conserver pour la comptabilité sont gardées sans votre nom ni vos coordonnées.\n\nDukan ERP est développé et exploité par TSX-MR.',
+      ar: 'كما أكدت، تم حذف {what} على Dukan ERP. تُحفظ السجلات التي يلزمنا القانون بحفظها لأغراض المحاسبة دون اسمك أو بيانات التواصل الخاصة بك.\n\nتطوّر TSX-MR منصة Dukan ERP وتشغّلها.',
     },
   },
   ...SUBSCRIPTION_EMAILS,

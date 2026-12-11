@@ -28,6 +28,8 @@ export interface BranchRequestView {
   requestedAt: string;
   /** Once active: the branch it became. */
   branchId: string | null;
+  /** 0139: what the store will do — the App Store product it is bought with (docs/123). */
+  activity: 'electronics' | 'money_agent' | 'both';
 }
 
 /** A name as it is compared for duplicates: trimmed, spaces collapsed, case and accents folded. */
@@ -134,7 +136,7 @@ export class BranchRequestsService {
   private async viewOf(companyId: Buffer, id: Buffer): Promise<BranchRequestView> {
     const row = await this.prisma.seatAllocation.findFirst({
       where: { id, companyId, kind: 'store' },
-      select: { id: true, label: true, location: true, status: true, requestedAt: true, branchId: true },
+      select: { id: true, label: true, location: true, status: true, requestedAt: true, branchId: true, activityTo: true },
     });
     if (!row) throw new BadRequestException({ code: 'branch_request_unknown', message: 'Unknown branch request.' });
     let state: BranchRequestState;
@@ -164,6 +166,7 @@ export class BranchRequestsService {
       state,
       requestedAt: row.requestedAt.toISOString(),
       branchId: row.branchId ? binToUuid(row.branchId) : null,
+      activity: row.activityTo ?? 'electronics',
     };
   }
 }

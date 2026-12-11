@@ -37,7 +37,16 @@ export class RegisterDto {
    * registration verifies, the one the portal instructions and every subscription message go to first, and what the
    * free trial waits for.
    */
-  @IsString() @MinLength(6) @MaxLength(24) phone: string;
+  /** Required to verify by WhatsApp; not taken when verifying by email (0141, see {@link verifyBy}). */
+  @IsOptional() @IsString() @MinLength(6) @MaxLength(24) phone?: string;
+
+  /**
+   * How the Owner proves the contact (0141): `whatsapp` (the default, what every released build sends by leaving it
+   * out) or `email`. Email is a normal option for everyone, through the same code service — same expiry, single use,
+   * send and attempt limits. An email registration takes no phone number: an unverified number would claim another
+   * person's WhatsApp identity and carry a consent nobody proved; the Owner adds and verifies one later.
+   */
+  @IsOptional() @IsIn(['whatsapp', 'email']) verifyBy?: 'whatsapp' | 'email';
 
   @IsString() @MinLength(8) @MaxLength(200) password: string;
   @IsIn(['en', 'ar', 'fr']) language: 'en' | 'ar' | 'fr';

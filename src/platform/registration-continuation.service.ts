@@ -75,6 +75,8 @@ export type CompletionResult =
       expiresIn: number;
       companyId: string;
       userId: string;
+      /** The contact this completion proved (0141): WhatsApp number or email. */
+      channel: 'email' | 'phone';
     }
   | { ok: false; reason: CompletionFailure };
 
@@ -307,6 +309,7 @@ export class RegistrationContinuationService {
       expiresIn: access.expiresIn,
       companyId: binToUuid(user.companyId),
       userId: binToUuid(user.id),
+      channel,
     };
   }
 }

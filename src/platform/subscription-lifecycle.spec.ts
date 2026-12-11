@@ -112,6 +112,8 @@ function makeWorld(status: Status, over: Record<string, unknown> = {}, branches:
         return data;
       },
     },
+    // 0141: a coverage change looks for seat purchases held for the store (R1); none here.
+    applePurchaseIntent: { findMany: async () => [] },
     branch: {
       // The per-store timeline names the stores; the activity roll asks for the branches with a change pending.
       findMany: async ({ where }: any = {}) =>

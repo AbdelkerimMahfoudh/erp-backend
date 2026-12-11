@@ -1,4 +1,4 @@
-import { Inject, Injectable, Logger } from '@nestjs/common';
+import { Inject, Injectable, Logger, Optional } from '@nestjs/common';
 import { OtpDeliveryState, OtpPurpose, OtpStatus, Prisma } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
 import { AppConfigService } from '../../common/config/app-config.service';
@@ -18,6 +18,13 @@ import {
   validateTemplateVariables,
   assertLanguageSupported,
 } from '../../messaging/templates';
+import { EMAIL_CHANNEL, EmailChannel, maskEmail } from '../../messaging/email-channel';
+
+/**
+ * Whether a code's destination is an email address (0144). Only a deletion code is ever sent to one: an account created
+ * by email (0141) has no WhatsApp number to send it to. Every other purpose is a WhatsApp code, as before.
+ */
+export const isEmailDestination = (destination: string): boolean => destination.includes('@');
 
 /**
  * Which approved message carries the code for a purpose (docs/64 §4).
@@ -36,6 +43,10 @@ import {
   isWellFormedCode,
   maskPhone,
 } from './otp-code.util';
+
+/** A destination as an audit or a screen may show it: an email's first letter and domain, or a masked number. */
+export const maskOtpDestination = (destination: string): string =>
+  isEmailDestination(destination) ? maskEmail(destination) : maskPhone(destination);
 
 /**
  * The OTP challenge lifecycle (F1 Stage 4A).
@@ -118,6 +129,7 @@ export class OtpService {
     private readonly config: AppConfigService,
     private readonly audit: AuditService,
     @Inject(WHATSAPP_CHANNEL) private readonly channel: WhatsAppChannel,
+    @Optional() @Inject(EMAIL_CHANNEL) private readonly email?: EmailChannel,
   ) {}
 
   get metrics(): Readonly<OtpMetrics> {
@@ -138,6 +150,11 @@ export class OtpService {
    */
   get canDeliver(): boolean {
     return this.isEnabled && this.channel.isEnabled;
+  }
+
+  /** {@link canDeliver} for an email address (0144): a pepper and an email provider that sends. */
+  get canDeliverEmail(): boolean {
+    return this.isEnabled && !!this.email?.isEnabled;
   }
 
   /** {@link canDeliver}, for one number: a channel in test mode reaches only its exact allowlist (D181 §4). */
@@ -227,10 +244,11 @@ export class OtpService {
     this.counters.requested++;
     await this.auditSafely('create', created.id, params.companyId, {
       purpose: params.purpose,
-      destination: maskPhone(params.destination),
+      destination: maskOtpDestination(params.destination),
     }, 'OTP challenge requested');
 
     const delivered = await this.deliver(
+      params.purpose,
       created.id,
       code,
       params.destination,
@@ -253,6 +271,7 @@ export class OtpService {
    * this design refuses (see docs/23).
    */
   private async deliver(
+    purpose: OtpPurpose,
     challengeId: Buffer,
     code: string,
     destination: string,
@@ -266,16 +285,19 @@ export class OtpService {
       ttlMinutes: String(Math.round(this.config.otpTtlSeconds / 60)),
     });
 
+    const byEmail = isEmailDestination(destination);
     let result: DeliveryResult;
     try {
-      result = await this.channel.send({
-        to: destination,
-        template: template.key,
-        language,
-        variables,
-        idempotencyKey: binToUuid(challengeId),
-        ...(verifiesContact ? { verifiesContact: true } : {}),
-      });
+      result = byEmail
+        ? await this.sendByEmail(purpose, destination, language, variables, binToUuid(challengeId))
+        : await this.channel.send({
+            to: destination,
+            template: template.key,
+            language,
+            variables,
+            idempotencyKey: binToUuid(challengeId),
+            ...(verifiesContact ? { verifiesContact: true } : {}),
+          });
     } catch (e) {
       // An adapter that throws must not leak its exception upward — the message
       // could contain a payload. Classify and move on.
@@ -283,7 +305,7 @@ export class OtpService {
         status: 'failed',
         reason: 'temporary',
         detail: 'Channel raised an unexpected error',
-        provider: this.channel.name,
+        provider: byEmail ? (this.email?.name ?? 'email') : this.channel.name,
       };
       this.logger.warn(`OTP delivery threw for challenge ${binToUuid(challengeId)}`);
       void e;
@@ -333,6 +355,33 @@ export class OtpService {
       accepted ? 'OTP delivery accepted by channel' : `OTP delivery failed: ${outcome.reason}`,
     );
     return accepted;
+  }
+
+  /**
+   * A deletion code to an email address (0144), through the email boundary's reviewed template. Any other purpose is
+   * refused as `rejected`: nothing else is approved to go by email from here.
+   */
+  private async sendByEmail(
+    purpose: OtpPurpose,
+    to: string,
+    language: MessageLanguage,
+    variables: Record<string, string>,
+    idempotencyKey: string,
+  ): Promise<DeliveryResult> {
+    const provider = this.email?.name ?? 'email';
+    if (purpose !== OtpPurpose.account_deletion) {
+      return { status: 'failed', reason: 'rejected', detail: 'Only deletion codes are sent by email', provider };
+    }
+    if (!this.email?.isEnabled) {
+      return { status: 'failed', reason: 'channel_unavailable', detail: 'No email provider is configured', provider };
+    }
+    return this.email.send({
+      to,
+      template: 'account.deletion',
+      language,
+      variables: { code: variables.code, ttlMinutes: variables.ttlMinutes },
+      idempotencyKey,
+    });
   }
 
   // ------------------------------------------------------------- verifying
@@ -623,7 +672,7 @@ export class OtpService {
       challengeId: binToUuid(c.id),
       purpose: c.purpose,
       status: c.status,
-      destinationMasked: maskPhone(c.destination),
+      destinationMasked: maskOtpDestination(c.destination),
       expiresAt: c.expiresAt.toISOString(),
       attemptsRemaining: Math.max(0, c.maxAttempts - c.attemptCount),
       resendAvailableAt: c.resendNotBefore ? c.resendNotBefore.toISOString() : null,

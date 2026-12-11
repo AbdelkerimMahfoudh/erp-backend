@@ -25,7 +25,24 @@ if [ -z "${API_IMAGE:-}" ] && [ -f "$CURRENT_IMAGES" ]; then
 fi
 record_images() { printf 'API_IMAGE=%s\nTOOLS_IMAGE=%s\n' "$API_IMAGE" "$TOOLS_IMAGE" > "$CURRENT_IMAGES"; }
 
-compose() { docker compose --env-file "$STACK_ENV" -f "$DEPLOY_DIR/docker-compose.staging.yml" "$@"; }
+# STAGING_SHARED_EDGE=1 (docs/132): staging on the production host, behind production's edge.
+COMPOSE_FILES=(-f "$DEPLOY_DIR/docker-compose.staging.yml")
+if [ "${STAGING_SHARED_EDGE:-0}" = 1 ]; then COMPOSE_FILES+=(-f "$DEPLOY_DIR/docker-compose.staging-shared.yml"); fi
+compose() { docker compose --env-file "$STACK_ENV" "${COMPOSE_FILES[@]}" "$@"; }
+
+# Shared host: join the API to production's edge network under ONE alias. Never via Compose, which would also
+# register `api` there -- the name production's Caddy proxies to (docs/132).
+staging_connect_production_edge() {
+  local id
+  id=$(compose ps -q api)
+  docker network disconnect erp-production_edge "$id" >/dev/null 2>&1 || true
+  docker network connect --alias erp-staging-api erp-production_edge "$id"
+  if docker inspect -f '{{json (index .NetworkSettings.Networks "erp-production_edge").DNSNames}}' "$id" | grep -q '"api"'; then
+    echo "Refusing: the staging API answers to \"api\" on production's network." >&2
+    docker network disconnect erp-production_edge "$id"
+    return 1
+  fi
+}
 
 # Wait until a service's container reports healthy (Docker HEALTHCHECK), or fail after N seconds.
 wait_healthy() {

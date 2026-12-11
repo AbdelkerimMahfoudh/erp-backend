@@ -369,6 +369,10 @@ const UNREAD_PINNED: { at: string; why: string }[] = [];
  */
 const PINNED: { at: string; count?: number; why: string }[] = [
   {
+    at: 'src/billing/apple/apple-purchase.service.ts ApplePurchaseService.createIntent = pending_payment',
+    why: 'An Apple purchase is offered only for a store request still waiting for payment (0139); a scheduled one was already paid for.',
+  },
+  {
     at: 'src/billing/billing.service.ts BillingService.ownCoveredOf = paid',
     why: 'A store opened with its own paid month (0137) is paid, never scheduled: no store is scheduled since 0137, and a scheduled seat has no store fee.',
   },

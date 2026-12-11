@@ -127,17 +127,17 @@ describe('two doors, one registration: the website’s platform/register* and th
     const platform = platformWith({ flow: website.flow });
     const appDoor = new AppRegistrationController(app.flow);
     await platform.register(ATTEMPT as never, req as never);
-    await platform.continueStart(start as never);
+    await platform.continueStart(start as never, req as never);
     await platform.continueConfirm(confirm as never, req as never);
     await appDoor.register(ATTEMPT as never, req as never);
-    await appDoor.continueStart(start as never);
+    await appDoor.continueStart(start as never, req as never);
     await appDoor.continueConfirm(confirm as never, req as never);
 
     expect(app.calls.slice(1)).toEqual(website.calls.slice(1));
     expect(app.calls[0]).toEqual(['register', [ATTEMPT, { source: 'mobile_registration', ip: '10.0.0.7' }]]);
     expect(website.calls).toEqual([
       ['register', [ATTEMPT, { source: 'website_registration', ip: '10.0.0.7' }]],
-      ['startVerification', [start]],
+      ['startVerification', [start, '10.0.0.7']],
       ['confirmVerification', [confirm, { ip: '10.0.0.7', userAgent: 'Dukan/1.0' }]],
     ]);
   });
@@ -323,5 +323,83 @@ describe('the WhatsApp number must be able to receive its code, or nothing is sa
       const refusal = await door.register(ATTEMPT as never, REQ as never).catch((e: unknown) => e);
       expect((refusal as ServiceUnavailableException).getResponse()).toMatchObject({ unavailableContacts: ['phone'] });
     }
+  });
+});
+
+describe('verify by email instead of WhatsApp (0141): a normal option, the same code service, no phone taken', () => {
+  const BY_EMAIL = { ...ATTEMPT, phone: undefined, whatsappConsentVersion: undefined, verifyBy: 'email' as const };
+
+  function emailFlow(canDeliver: (channel: string) => boolean) {
+    const asked: string[] = [];
+    const seen: Record<string, unknown>[] = [];
+    const consent: unknown[] = [];
+    const audit: Record<string, unknown>[] = [];
+    const registration = {
+      register: async (input: Record<string, unknown>) => {
+        seen.push(input);
+        return { companyId: binToUuid(newUuidV7Bin()), publicStoreId: 'P', activity: 'electronics', status: 'pending_activation', created: true, trialEligible: true };
+      },
+      pendingOwnerFor: async () => ({ companyId: Buffer.alloc(16, 1), userId: Buffer.alloc(16, 2), destinationMasked: 'ai***@example.test', channel: 'email' }),
+    };
+    const continuation = {
+      issue: async () => ({ token: 't'.repeat(43), expiresAt: '2026-12-08T10:15:00.000Z' }),
+      startChallenge: async () => ({ ok: true, destination: 'aicha@example.test', delivery: 'sent' }),
+      complete: async () => ({ ok: true, accessToken: 'a', refreshToken: 'r', expiresIn: 900, companyId: binToUuid(Buffer.alloc(16, 1)), userId: 'u', channel: 'email' }),
+    };
+    const records = { recordPending: async (x: unknown) => void consent.push(x) };
+    const flow = new RegistrationFlowService(
+      registration as never,
+      continuation as never,
+      { canDeliver: (channel: string) => (asked.push(channel), canDeliver(channel)) } as never,
+      records as never,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      { record: async (x: Record<string, unknown>) => void audit.push(x) } as never,
+    );
+    return { flow, asked, seen, consent, audit };
+  }
+
+  it('creates the business with the email as its only contact: no phone, no WhatsApp consent, the code goes by email', async () => {
+    const { flow, asked, seen, consent } = emailFlow(() => true);
+    const answer = await flow.register(BY_EMAIL as never, APP);
+    expect(asked).toEqual(['email']);
+    expect(seen).toEqual([expect.objectContaining({ email: 'aicha@example.test', phone: undefined, trialEligible: true })]);
+    expect(consent).toEqual([]);
+    expect(answer).toMatchObject({ next: 'verify_contact', verification: { channel: 'email' } });
+  });
+
+  it('refuses up front, nothing saved, when no real email provider is on', async () => {
+    const { flow, seen } = emailFlow((channel) => channel === 'phone');
+    const refusal = await flow.register(BY_EMAIL as never, APP).catch((e: unknown) => e);
+    expect((refusal as ServiceUnavailableException).getResponse()).toMatchObject({ code: 'registration_unavailable', unavailableContacts: ['email'] });
+    expect(seen).toEqual([]);
+  });
+
+  it('needs an email, and takes no phone number beside it', async () => {
+    const { flow, seen, asked } = emailFlow(() => true);
+    for (const attempt of [{ ...BY_EMAIL, email: undefined }, { ...BY_EMAIL, email: '  ' }, { ...BY_EMAIL, phone: '+22243210987' }]) {
+      await expect(flow.register(attempt as never, APP)).rejects.toBeInstanceOf(BadRequestException);
+    }
+    expect([seen, asked]).toEqual([[], []]);
+  });
+
+  it('records which channel carried the code and which one was proved — never the code or the contact', async () => {
+    const { flow, audit } = emailFlow(() => true);
+    await flow.startVerification({ continuation: 'c'.repeat(43), language: 'en' }, '10.0.0.7');
+    await flow.confirmVerification({ continuation: 'c'.repeat(43), code: '123456' }, { ip: '10.0.0.7' });
+    expect(audit.map((a) => [a.action, a.after])).toEqual([
+      ['registration.verification_sent', { channel: 'email' }],
+      ['registration.verified', { channel: 'email' }],
+    ]);
+    expect(JSON.stringify(audit)).not.toMatch(/123456|aicha/);
+  });
+
+  it('WhatsApp stays the default: a body without verifyBy is the WhatsApp registration it always was', async () => {
+    const { flow, asked, consent } = emailFlow(() => true);
+    await flow.register(ATTEMPT as never, APP);
+    expect(asked).toEqual(['phone']);
+    expect(consent).toHaveLength(1);
   });
 });
