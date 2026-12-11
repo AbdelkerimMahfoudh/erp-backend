@@ -11,6 +11,7 @@ import { WhatsAppConsentController } from './whatsapp-consent.controller';
 import { ProvenWhatsAppChannel, WhatsAppReadiness } from './delivery-readiness';
 import { createEmailChannel, EMAIL_CHANNEL, EmailChannel, senderFor } from './email-channel';
 import { LoggedEmailChannel } from './email-log';
+import { AllowlistEmailChannel, assertAllowlistFor } from './email-allowlist';
 import { RecipientHasher } from './recipient-hash';
 import { WhatsAppRecords } from './whatsapp-records';
 import { ConsentGatedWhatsAppChannel, GovernedWhatsAppChannel, parseTestRecipients, type WhatsAppSendControls } from './whatsapp-policy';
@@ -213,7 +214,10 @@ export function cloudApiConfigFrom(config: AppConfigService): CloudApiConfig | n
               : null,
         });
         if (choice !== 'smtp' && choice !== 'resend') return raw;
-        return new LoggedEmailChannel(
+        // Staging sends real email only to its named test recipients (docs/132); production must name none.
+        const allowlist = config.emailAllowedRecipients;
+        assertAllowlistFor(process.env.APP_ENV ?? '', true, allowlist);
+        const logged = new LoggedEmailChannel(
           raw,
           prisma,
           hasher,
@@ -224,6 +228,7 @@ export function cloudApiConfigFrom(config: AppConfigService): CloudApiConfig | n
           },
           (template) => (choice === 'smtp' ? senderFor(template, senders) : config.emailFrom),
         );
+        return allowlist.trim() ? new AllowlistEmailChannel(logged, allowlist) : logged;
       },
     },
   ],

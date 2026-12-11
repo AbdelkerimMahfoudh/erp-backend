@@ -176,6 +176,9 @@ export class AppConfigService {
   get emailDailyReserve(): number {
     return this.get('EMAIL_DAILY_RESERVE');
   }
+  get emailAllowedRecipients(): string {
+    return this.get('EMAIL_ALLOWED_RECIPIENTS') ?? '';
+  }
   get emailRecipientDailyLimit(): number {
     return this.get('EMAIL_RECIPIENT_DAILY_LIMIT');
   }
