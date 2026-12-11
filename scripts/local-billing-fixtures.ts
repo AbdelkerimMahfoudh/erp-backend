@@ -69,9 +69,13 @@ async function readPassword(): Promise<string> {
   }
 }
 
-async function main(): Promise<void> {
-  const database = assertLocalDevelopment();
-  console.log(`\n  local billing fixtures — ${database}${APPLY ? '' : '   (dry run)'}\n`);
+/**
+ * Makes the labelled businesses on the database `guard` approves. Run directly, this file uses the local guard only;
+ * scripts/staging-billing-fixtures.ts is the one other caller, with its own staging guard (docs/132).
+ */
+export async function runBillingFixtures(guard: () => string, title: string): Promise<void> {
+  const database = guard();
+  console.log(`\n  ${title} — ${database}${APPLY ? '' : '   (dry run)'}\n`);
 
   const app = await NestFactory.createApplicationContext(AppModule, { logger: ['error', 'warn'] });
   const prisma = app.get(PrismaService);
@@ -229,7 +233,9 @@ async function main(): Promise<void> {
   }
 }
 
-main().catch((e) => {
-  console.error(e instanceof Error ? e.message : e);
-  process.exitCode = 1;
-});
+if (require.main === module) {
+  runBillingFixtures(assertLocalDevelopment, 'local billing fixtures').catch((e) => {
+    console.error(e instanceof Error ? e.message : e);
+    process.exitCode = 1;
+  });
+}
