@@ -73,7 +73,7 @@ async function readPassword(): Promise<string> {
  * Makes the labelled businesses on the database `guard` approves. Run directly, this file uses the local guard only;
  * scripts/staging-billing-fixtures.ts is the one other caller, with its own staging guard (docs/132).
  */
-export async function runBillingFixtures(guard: () => string, title: string, idPrefix = 'local'): Promise<void> {
+export async function runBillingFixtures(guard: () => string, title: string, idPrefix = 'local', emailDomain = 'fixtures.dukan.test'): Promise<void> {
   const database = guard();
   console.log(`\n  ${title} — ${database}${APPLY ? '' : '   (dry run)'}\n`);
 
@@ -135,7 +135,7 @@ export async function runBillingFixtures(guard: () => string, title: string, idP
   }
 
   async function make(s: Scenario, password: string): Promise<Biz> {
-    const email = `${s.key}@fixtures.dukan.test`;
+    const email = `${s.key}@${emailDomain}`;
     const made = await registration.register({
       idempotencyKey: `${idPrefix}-fixture-${email}`, ownerName: `Test Owner ${s.key}`, businessName: s.name,
       // As the app's own signup does (registration-flow.service): eligible for the free trial, which starts
@@ -217,7 +217,7 @@ export async function runBillingFixtures(guard: () => string, title: string, idP
   try {
     const password = APPLY ? await readPassword() : '';
     for (const s of SCENARIOS) {
-      const email = `${s.key}@fixtures.dukan.test`;
+      const email = `${s.key}@${emailDomain}`;
       const exists = await prisma.user.findFirst({ where: { email }, select: { id: true } });
       const label = `  ${s.name.padEnd(44)} ${email.padEnd(36)}`;
       if (exists) { console.log(`${label} already present — left alone`); continue; }
