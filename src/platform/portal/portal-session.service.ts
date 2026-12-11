@@ -72,6 +72,10 @@ export class PortalSessionService {
 
   async signIn(dto: PortalSignInDto, meta: { ip?: string; userAgent?: string }): Promise<PortalSignInAnswer> {
     const result = await this.auth.login({ identifier: dto.identifier, password: dto.password } as LoginDto, meta);
+    // A registration whose contact was never verified is finished in the app, where its code screen is (docs/132).
+    if ('status' in result && result.status === 'verify_contact') {
+      throw new ForbiddenException({ code: 'registration_unfinished', message: 'Finish your registration in the Dukan ERP app first: confirm the code sent to you.' });
+    }
     if ('status' in result) return result;
     return { status: 'signed_in', ...(await this.opened(result)) };
   }
