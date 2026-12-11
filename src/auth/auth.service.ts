@@ -1,5 +1,6 @@
 import { storesOfUser, storesText, storesTextAr, type NamedStore } from '../common/account-label';
 import { Injectable, Logger, Optional, UnauthorizedException } from '@nestjs/common';
+import { ModuleRef } from '@nestjs/core';
 import { AppConfigService } from '../common/config/app-config.service';
 import { User } from '@prisma/client';
 import { UsersService } from '../users/users.service';
@@ -60,7 +61,17 @@ export interface AccountChoiceResponse {
   accounts: { accountRef: string; companyName: string; companyNameAr: string | null; userName: string; userNameAr: string | null; tradingName: string | null; tradingNameAr: string | null; stores: NamedStore[] }[];
 }
 
-export type LoginResult = AuthTokenResponse | AccountChoiceResponse;
+/**
+ * The password matched the Owner of a registration whose contact was never verified (docs/132): no session yet — the
+ * same continuation /auth/register gives, so the app goes straight to the code screen and finishes the registration.
+ */
+export interface VerifyContactResponse {
+  status: 'verify_contact';
+  continuation: { token: string; expiresAt: string; expiresInSeconds: number };
+  verification: { destination: string; channel: 'email' | 'phone' };
+}
+
+export type LoginResult = AuthTokenResponse | AccountChoiceResponse | VerifyContactResponse;
 
 /** How long somebody has to pick a shop before starting again. */
 export const ACCOUNT_CHOICE_TTL_SECONDS = 120;
@@ -77,6 +88,7 @@ export class AuthService {
     private readonly devices: DevicesService,
     private readonly prisma: PrismaService,
     @Optional() private readonly config?: AppConfigService,
+    @Optional() private readonly moduleRef?: ModuleRef,
   ) {}
 
   async login(dto: LoginDto, meta: { ip?: string; userAgent?: string }): Promise<LoginResult> {
@@ -140,7 +152,30 @@ export class AuthService {
     }
 
     const user = matches[0];
+    const unfinished = await this.unfinishedRegistration(user);
+    if (unfinished) return unfinished;
     return this.completeLogin(user, dto, meta);
+  }
+
+  /**
+   * The Owner of a self-registered business whose contact was never verified: the continuation, not a session
+   * (docs/132). Before this, signing in handed them a session for a business that could not open, with no way back to
+   * the code. Only after the password matched; nothing about the account is said otherwise.
+   */
+  private async unfinishedRegistration(user: User): Promise<VerifyContactResponse | null> {
+    if (!this.moduleRef || user.emailVerifiedAt || user.phoneVerifiedAt) return null;
+    // Loaded here, not at the top: the platform module imports this one.
+    const { RegistrationService } = await import('../platform/registration.service');
+    const { RegistrationContinuationService, CONTINUATION_TTL_SECONDS } = await import('../platform/registration-continuation.service');
+    const registration = this.moduleRef.get(RegistrationService, { strict: false });
+    const owner = await registration.pendingOwnerFor(binToUuid(user.companyId));
+    if (!owner || !owner.userId.equals(user.id)) return null;
+    const continuation = await this.moduleRef.get(RegistrationContinuationService, { strict: false }).issue(owner.companyId, owner.userId);
+    return {
+      status: 'verify_contact',
+      continuation: { token: continuation.token, expiresAt: continuation.expiresAt, expiresInSeconds: CONTINUATION_TTL_SECONDS },
+      verification: { destination: owner.destinationMasked, channel: owner.channel },
+    };
   }
 
   /**
