@@ -3094,7 +3094,7 @@ model OtpChallenge {
   /// The destination AS IT WAS when the challenge was created. Snapshotted so a
   /// later phone change cannot retarget a live challenge, and so support can see
   /// where a code actually went.
-  destination String @db.VarChar(24)
+  destination String @db.VarChar(254)
 
   /// For `phone_verification`: the candidate number being proven. Verification
   /// only writes `User.phoneVerifiedAt` when this still matches the user's
@@ -3173,7 +3173,7 @@ model AccountDeletionRequest {
   /// The live deletion challenge. Replaced on resend; re-read by the executor.
   challengeId       Bytes? @map("challenge_id") @db.Binary(16)
   /// Where the code went, masked. Never the full number.
-  destinationMasked String @map("destination_masked") @db.VarChar(24)
+  destinationMasked String @map("destination_masked") @db.VarChar(128)
   language          String @default("en") @db.VarChar(5)
 
   activeKey  Bytes?  @map("active_key") @db.Binary(16)
