@@ -158,11 +158,9 @@ describe('what never goes by email (the owner’s security correction of 2026-10
   const read = (path: string) => require('node:fs').readFileSync(require('node:path').join(__dirname, '..', path), 'utf8') as string;
 
   it('a code, a deletion confirmation or a financial report has no email path: the services that send them hold no email channel', () => {
-    // OTPs (sign-in steps, a changed number, deletion codes), the deletion confirmation, closing reports, the employee's
-    // invitation code (D214), the number change and the registration's number code, and the portal's sign-in.
+    // Closing reports, the employee's invitation code (D214), the number change and the registration's number code, and
+    // the portal's sign-in. The code service and the deletion are the one exception, held to deletion only (below).
     for (const file of [
-      'auth/otp/otp.service.ts',
-      'account/account-deletion.service.ts',
       'closing/closing-notice.service.ts',
       'staff/staff-invitation.service.ts',
       'account/account.service.ts',
@@ -171,6 +169,19 @@ describe('what never goes by email (the owner’s security correction of 2026-10
     ]) {
       expect({ file, email: /EMAIL_CHANNEL|EmailChannel/.test(read(file)) }).toEqual({ file, email: false });
     }
+  });
+
+  it('the one exception (0144; owner, 2026-12-11): a deletion code and its notice, by email, only for an account with no verified number', () => {
+    const otp = read('auth/otp/otp.service.ts');
+    // The code service sends exactly one email template, and only for a deletion code; any other purpose is refused.
+    expect(otp.match(/template: '[\w.]+'/g)).toEqual(["template: 'account.deletion'"]);
+    expect(otp).toMatch(/if \(purpose !== OtpPurpose\.account_deletion\) \{\s*return \{ status: 'failed', reason: 'rejected'/);
+    const deletion = read('account/account-deletion.service.ts');
+    // A verified number is always the channel; a verified email only when there is none; nothing unverified.
+    expect(deletion).toMatch(
+      /if \(user\.phone && user\.phoneVerifiedAt\) return \{ channel: 'whatsapp'[^\n]*\n\s*if \(user\.email && user\.emailVerifiedAt\) return \{ channel: 'email'[^\n]*\n\s*return null;/,
+    );
+    expect(deletion.match(/template: '[\w.]+'/g)).toEqual(["template: 'account.deleted'"]);
   });
 
   it('an employee’s invitation code goes only to the invitation’s own WhatsApp number', () => {
