@@ -29,6 +29,9 @@ export ACME_EMAIL EDGE_HTTP_BIND EDGE_HTTPS_BIND
 case "$DEPLOY_PROFILE" in
   production)
     PROJECT=erp-production; BASE=/srv/erp-production; OTHERS="erp-staging erp-rehearsal"
+    # docs/132: the shared-host staging, allowed only by this exact opt-in in stack.env. Its own scripts keep it off
+    # production's database, secrets and network names; the rehearsal stays refused.
+    [ "${ALLOW_SHARED_STAGING:-}" = erp-staging ] && OTHERS="erp-rehearsal"
     [ "$API_HOST" = api.tsxmr.com ] || die "the production API host is api.tsxmr.com (stack.env says $API_HOST)."
     [ "$EDGE_HTTP_BIND" = 80 ] && [ "$EDGE_HTTPS_BIND" = 443 ] || die "production publishes the edge on 80 and 443."
     ;;
