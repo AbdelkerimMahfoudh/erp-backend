@@ -2,8 +2,8 @@
 # STAGING_SHARED_EDGE=1. Production's edge already owns ports 80/443, so:
 #
 #   - staging's own edge never starts (profile `own-edge`, which nothing enables);
-#   - the API joins production's edge network, under the alias `erp-staging-api`, so production's Caddy can reach it
-#     through deploy/staging/shared-edge/staging-api.caddy (copied into production's enabled sites by hand, once);
+#   - the API joins production's edge network under the sole alias `erp-staging-api` (deploy.sh),
+#     so production's Caddy can reach it through deploy/staging/shared-edge/staging-api.caddy (copied into production's enabled sites by hand, once);
 #   - staging's database stays on staging's own internal network: production cannot reach it, nor it production;
 #   - memory is capped, because production shares the machine.
 services:
@@ -22,10 +22,9 @@ services:
 
   api:
     mem_limit: 512m
-    networks:
-      internal: {}
-      production-edge:
-        aliases: [erp-staging-api]
+    # NOT joined to production's edge network here: Compose would add the service name pi as an alias there too,
+    # and production's Caddy proxies to pi:3010 -- production traffic would round-robin into staging. deploy.sh
+    # connects it by hand with the single alias erp-staging-api (staging_connect_production_edge in lib.sh).
 
   edge:
     profiles: [own-edge]
@@ -36,7 +35,3 @@ services:
   tools:
     mem_limit: 512m
 
-networks:
-  production-edge:
-    external: true
-    name: erp-production_edge
